@@ -101,7 +101,11 @@ HF_SIDEWALK_IGNORE = ("unlabeled", "void-ground", "void-dynamic", "void-static",
 # ---- per-dataset supervision: which classes an image can say both "yes" and "no" about ----
 ALL_CLASSES = list(range(N_SEM))
 SUPERVISED = {
-    "coco_stuff": ALL_CLASSES, "ade20k": ALL_CLASSES, "hf_sidewalk": ALL_CLASSES,
+    "coco_stuff": ALL_CLASSES, "ade20k": ALL_CLASSES,
+    # These taxonomies do not annotate indoor floor or glass. Their absence
+    # must not become negative training evidence for an unannotated task.
+    "hf_sidewalk": [SEM_ID[name] for name in ("walkable_path", "road", "wall", "staircase", "door", "sky")],
+    "bdd100k": [SEM_ID[name] for name in ("walkable_path", "road", "wall", "sky")],
     "gdd_train": [SEM_ID["glass"]], "gdd_test": [SEM_ID["glass"]],
     "stairs_kaist": [SEM_ID["staircase"]],
 }

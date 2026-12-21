@@ -55,7 +55,12 @@ class YoloDetectorBackend:
 
         predict_kwargs = {"conf": self.conf, "verbose": False}
         if self.device is not None:
-            predict_kwargs["device"] = self.device
+            import torch
+            # Ultralytics' string device selector resets global CPU threads
+            # and CUDA_VISIBLE_DEVICES during lazy predictor setup. A resolved
+            # torch.device bypasses that selector, preserving our explicit
+            # process policy and the same CUDA index as depth/segmentation.
+            predict_kwargs["device"] = torch.device(self.device)
         # Ultralytics treats NumPy arrays as OpenCV-style BGR; our contract is RGB.
         image_bgr = np.ascontiguousarray(image[:, :, ::-1])
         results = self._model.predict(image_bgr, **predict_kwargs)

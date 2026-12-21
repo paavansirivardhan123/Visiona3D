@@ -5,12 +5,13 @@ process a downscaled copy for speed, so the intrinsics must be scaled by the
 same factors. Aspect ratio changes are rejected: a distorted frame would make
 every metric depth value and every 3D anchor wrong.
 
-No OpenCV import here; ``live.runner`` performs the actual resize.
+OpenCV is imported lazily only when a distorted frame needs rectification.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import numpy as np
 
 from core.config import Intrinsics
 from geometry.camera import scale_intrinsics
@@ -18,6 +19,83 @@ from geometry.camera import scale_intrinsics
 DEFAULT_PROC_WIDTH = 640  # TO TUNE ON REAL DATA: processing width cap
 MIN_PROC_WIDTH = 160
 MAX_ASPECT_DEVIATION = 0.02
+
+
+class FrameRectifier:
+    """Rectify calibrated RGB frames before segmentation/depth/detection.
+
+    The output uses the same pinhole matrix and dimensions as ``K`` (no crop),
+    so the returned intrinsics have no residual distortion. ``valid_mask``
+    excludes border samples without measured source pixels; callers must pass
+    it through perception as the image support mask, rather than interpreting
+    black fill as floor. Supply intrinsics at the image resolution used here;
+    when resizing first, scale the calibration by the same factors.
+    """
+
+    def __init__(self, K: Intrinsics, distortion: list[float] | np.ndarray | None):
+        self.K = K
+        coeffs = np.asarray([] if distortion is None else distortion, dtype=np.float64).reshape(-1)
+        if coeffs.size not in (0, 4, 5, 8, 12, 14) or not np.isfinite(coeffs).all():
+            raise ValueError("distortion requires 4, 5, 8, 12 or 14 finite coefficients")
+        self.distortion = coeffs
+        self.valid_mask = np.ones((K.height, K.width), dtype=bool)
+        self._maps = None
+        if coeffs.size and np.any(coeffs != 0):
+            import cv2
+            matrix = np.array([[K.fx, 0.0, K.cx], [0.0, K.fy, K.cy],
+                               [0.0, 0.0, 1.0]], dtype=np.float64)
+            self._maps = cv2.initUndistortRectifyMap(
+                matrix, coeffs, None, matrix, (K.width, K.height), cv2.CV_32FC1,
+            )
+            map_x, map_y = self._maps
+            self.valid_mask = (np.isfinite(map_x) & np.isfinite(map_y)
+                               & (map_x >= 0) & (map_x <= K.width - 1)
+                               & (map_y >= 0) & (map_y <= K.height - 1))
+
+    def rectify(self, image: np.ndarray) -> tuple[np.ndarray, Intrinsics]:
+        """Return a rectified RGB image and its pinhole intrinsics."""
+        image = np.asarray(image)
+        if image.shape != (self.K.height, self.K.width, 3) or image.dtype != np.uint8:
+            raise ValueError("rectification requires capture-size RGB uint8 image")
+        if self._maps is None:
+            return image, self.K
+        import cv2
+        result = cv2.remap(image, self._maps[0], self._maps[1], cv2.INTER_LINEAR,
+                           borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        return result, self.K
+
+    def rectify_labels(self, mask: np.ndarray, ignore_value: int = 255) -> np.ndarray:
+        """Remap dense uint8 ground-truth labels with nearest sampling."""
+        labels = np.asarray(mask)
+        if labels.shape != (self.K.height, self.K.width) or labels.dtype != np.uint8:
+            raise ValueError("rectification requires image-size uint8 labels")
+        if not 0 <= int(ignore_value) <= 255:
+            raise ValueError("label ignore_value must fit uint8")
+        if self._maps is None:
+            return labels.copy()
+        import cv2
+        result = cv2.remap(labels, self._maps[0], self._maps[1], cv2.INTER_NEAREST,
+                           borderMode=cv2.BORDER_CONSTANT, borderValue=int(ignore_value))
+        result[~self.valid_mask] = int(ignore_value)
+        return result
+
+    def rectify_depth(self, depth: np.ndarray) -> np.ndarray:
+        """Remap camera Z-depth GT to rectified rays; unsupported pixels are NaN.
+
+        Nearest sampling preserves measured depth values and avoids blending
+        foreground/background across an occlusion boundary.
+        """
+        values = np.asarray(depth, dtype=np.float32)
+        if values.shape != (self.K.height, self.K.width):
+            raise ValueError("rectification requires image-size depth")
+        values = np.where(np.isfinite(values) & (values > 0), values, np.nan).astype(np.float32)
+        if self._maps is None:
+            return values
+        import cv2
+        result = cv2.remap(values, self._maps[0], self._maps[1], cv2.INTER_NEAREST,
+                           borderMode=cv2.BORDER_CONSTANT, borderValue=float("nan"))
+        result[~self.valid_mask] = np.nan
+        return result
 
 
 @dataclass(frozen=True)
@@ -107,6 +185,7 @@ def provenance_is_measured(provenance: str | None) -> bool:
 
 __all__ = [
     "DEFAULT_PROC_WIDTH",
+    "FrameRectifier",
     "ProcessingSize",
     "intrinsics_from_hfov",
     "processing_size",

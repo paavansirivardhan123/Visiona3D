@@ -19,7 +19,8 @@ def validate_own_labels(root: Path, label_dir: str = "labels_sem") -> dict:
     Reports counts, mismatches, illegal values and how much of each class is present (so gaps are visible).
     """
     root = Path(root)
-    images = sorted((root / "images").glob("*.jpg"))
+    images = sorted(p for p in (root / "images").iterdir()
+                    if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp", ".webp"}) if (root / "images").is_dir() else []
     report = dict(images=len(images), labeled=0, missing=[], size_mismatch=[], illegal_values=[], unreadable=[],
                   class_pixels={n: 0 for n in T.SEM_CLASSES}, other_pixels=0, ignore_pixels=0, total_pixels=0)
     for img in images:
@@ -31,10 +32,16 @@ def validate_own_labels(root: Path, label_dir: str = "labels_sem") -> dict:
         if mask is None:
             report["unreadable"].append(img.name)
             continue
+        if mask.ndim == 3 and mask.shape[2] == 1:
+            mask = mask[..., 0]
         if mask.ndim == 3:
             report["illegal_values"].append(f"{img.name}: mask has {mask.shape[2]} channels, expected 1")
             continue
-        shape = cv2.imread(str(img)).shape[:2]
+        image = cv2.imread(str(img))
+        if image is None:
+            report["unreadable"].append(img.name)
+            continue
+        shape = image.shape[:2]
         if mask.shape != shape:
             report["size_mismatch"].append(f"{img.name}: image {shape} vs mask {mask.shape}")
             continue
@@ -51,5 +58,6 @@ def validate_own_labels(root: Path, label_dir: str = "labels_sem") -> dict:
         report["labeled"] += 1
     t = max(report["total_pixels"], 1)
     report["class_share"] = {n: v / t for n, v in report["class_pixels"].items()}
-    report["ok"] = report["labeled"] > 0 and not (report["size_mismatch"] or report["illegal_values"] or report["unreadable"])
+    report["ok"] = report["labeled"] == report["images"] > 0 and not (
+        report["missing"] or report["size_mismatch"] or report["illegal_values"] or report["unreadable"])
     return report

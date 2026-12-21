@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "entries": [
+    {
+      "train_split": "ade20k_train",
+      "holdout_split": "ade20k_val",
+      "train_image": "ADEChallengeData2016/images/training/ADE_train_00000399.jpg",
+      "holdout_image": "ADEChallengeData2016/images/validation/ADE_val_00000045.jpg",
+      "sha256": "41da8f4a1d07ece087e65ea78ae6e6feda7d5a6b090a32468731b5b73891f8de",
+      "reason": "identical official training/validation image bytes"
+    },
+    {
+      "train_split": "ade20k_train",
+      "holdout_split": "ade20k_val",
+      "train_image": "ADEChallengeData2016/images/training/ADE_train_00001912.jpg",
+      "holdout_image": "ADEChallengeData2016/images/validation/ADE_val_00000049.jpg",
+      "sha256": "be708bd3941fc6a4281513c437882d6cbb113bdc24c5d88407e12115084a364f",
+      "reason": "identical official training/validation image bytes"
+    },
+    {
+      "train_split": "ade20k_train",
+      "holdout_split": "ade20k_val",
+      "train_image": "ADEChallengeData2016/images/training/ADE_train_00001936.jpg",
+      "holdout_image": "ADEChallengeData2016/images/validation/ADE_val_00000048.jpg",
+      "sha256": "7889e7c77a4b15d2e5f8c528eb2446d009a063f65a581d25e7c90eea6d5142a6",
+      "reason": "identical official training/validation image bytes"
+    },
+    {
+      "train_split": "ade20k_train",
+      "holdout_split": "ade20k_val",
+      "train_image": "ADEChallengeData2016/images/training/ADE_train_00002880.jpg",
+      "holdout_image": "ADEChallengeData2016/images/validation/ADE_val_00001164.jpg",
+      "sha256": "e50d173b017e1c74050b90482ceed99372e768631b438a8dc6d663f2e7fde104",
+      "reason": "identical official training/validation image bytes"
+    },
+    {
+      "train_split": "ade20k_train",
+      "holdout_split": "ade20k_val",
+      "train_image": "ADEChallengeData2016/images/training/ADE_train_00002932.jpg",
+      "holdout_image": "ADEChallengeData2016/images/validation/ADE_val_00001166.jpg",
+      "sha256": "634180c54b22d4874f0254744009b3b691f4acf10d9a4b47bacd9f8b07fb0dfc",
+      "reason": "identical official training/validation image bytes"
+    },
+    {
+      "train_split": "ade20k_train",
+      "holdout_split": "ade20k_val",
+      "train_image": "ADEChallengeData2016/images/training/ADE_train_00004117.jpg",
+      "holdout_image": "ADEChallengeData2016/images/validation/ADE_val_00000162.jpg",
+      "sha256": "c9aa63676447f23ed8328e27f12263516c6b1e4351ad2acc453f3c3f8d3e15d4",
+      "reason": "identical official training/validation image bytes"
+    },
+    {
+      "train_split": "ade20k_train",
+      "holdout_split": "ade20k_val",
+      "train_image": "ADEChallengeData2016/images/training/ADE_train_00006244.jpg",
+      "holdout_image": "ADEChallengeData2016/images/validation/ADE_val_00001278.jpg",
+      "sha256": "3ddb33dc19c19a76a21746638abbf9fc1d900ca0ad000de01e67782df613ed1a",
+      "reason": "identical official training/validation image bytes"
+    },
+    {
+      "train_split": "ade20k_train",
+      "holdout_split": "ade20k_val",
+      "train_image": "ADEChallengeData2016/images/training/ADE_train_00011349.jpg",
+      "holdout_image": "ADEChallengeData2016/images/validation/ADE_val_00000159.jpg",
+      "sha256": "3d9d8b2fd0f6a0e140a517d103aabbdeda5642a7a4680ceb22e777d76cd324b5",
+      "reason": "identical official training/validation image bytes"
+    },
+    {
+      "train_split": "ade20k_train",
+      "holdout_split": "ade20k_val",
+      "train_image": "ADEChallengeData2016/images/training/ADE_train_00012060.jpg",
+      "holdout_image": "ADEChallengeData2016/images/validation/ADE_val_00001559.jpg",
+      "sha256": "2e113ebd6636dd016c166cb0bbb8a7120de8830ae9a9c15aaa3f4c79e8917388",
+      "reason": "identical official training/validation image bytes"
+    }
+  ]
+}

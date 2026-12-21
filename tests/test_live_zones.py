@@ -266,6 +266,7 @@ class TestRunnerZoneAccumulation:
         runner.trace = SessionTrace()
         runner.map_cfg = CFG
         runner._map_zones = {}
+        runner.config = SimpleNamespace(max_map_cells=50000)
         return runner
 
     def test_frame_votes_accumulate_in_the_world(self):

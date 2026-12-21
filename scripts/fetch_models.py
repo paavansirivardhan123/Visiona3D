@@ -8,6 +8,8 @@ id resolves (network). Agents must not run ``--yes`` or ``--check``.
 from __future__ import annotations
 
 import argparse
+import json
+import re
 from pathlib import Path
 import sys
 from typing import Any, Sequence
@@ -67,11 +69,29 @@ def _print_table() -> None:
 
 
 def _download_hf(model: dict[str, Any]) -> None:
-    from huggingface_hub import snapshot_download  # lazy
+    from huggingface_hub import HfApi, snapshot_download  # lazy
 
     target = REPO_ROOT / model["target"]
     target.mkdir(parents=True, exist_ok=True)
-    snapshot_download(repo_id=model["id"], local_dir=str(target))
+    revision = model.get("revision") or HfApi().model_info(model["id"], timeout=30).sha
+    if not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{40}", revision):
+        raise ValueError(f"model {model['id']} did not resolve to an immutable commit")
+    snapshot_download(repo_id=model["id"], revision=revision, local_dir=str(target))
+    model["revision"] = revision
+
+
+def write_manifest(path: Path, models: list[dict[str, Any]]) -> None:
+    """Record immutable HF revisions and SHA-256 identities of installed assets."""
+    from calibration.runtime_bundle import fingerprint_model_files
+    entries = []
+    for model in models:
+        target = REPO_ROOT / model["target"]
+        if target.exists():
+            entries.append({"id": model["id"], "target": model["target"],
+                            "revision": model.get("revision"),
+                            "sha256": fingerprint_model_files({"model": target})["model"]})
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"schema_version": 1, "models": entries}, indent=2), encoding="utf-8")
 
 
 def _download_ultralytics(model: dict[str, Any]) -> None:
@@ -115,6 +135,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="list only (default; no network)")
     parser.add_argument("--yes", action="store_true", help="actually download the weights")
     parser.add_argument("--check", action="store_true", help="verify model ids resolve (network)")
+    parser.add_argument("--manifest", type=Path, default=REPO_ROOT / "weights" / "model-manifest.json",
+                        help="reuse recorded HF revisions and verify model hashes; written after downloads")
     args = parser.parse_args(argv)
 
     if args.yes and args.check:
@@ -135,16 +157,34 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     print("\nDownloading weights...")
+    prior = {}
+    if args.manifest.exists():
+        payload = json.loads(args.manifest.read_text(encoding="utf-8"))
+        if payload.get("schema_version") != 1:
+            raise ValueError("unsupported model manifest version")
+        prior = {entry["id"]: entry for entry in payload["models"]}
+    downloaded_models = []
     manual: list[dict[str, Any]] = []
-    for model in MODELS:
+    for original in MODELS:
+        model = dict(original)
         if model["kind"] == "manual":
             manual.append(model)
+            downloaded_models.append(model)
             continue
+        if model["id"] in prior:
+            model["revision"] = prior[model["id"]].get("revision")
         print(f"- {model['id']} -> {model['target']}")
         if model["kind"] == "hf":
             _download_hf(model)
         else:
             _download_ultralytics(model)
+        if model["id"] in prior:
+            from calibration.runtime_bundle import fingerprint_model_files
+            actual = fingerprint_model_files({"model": REPO_ROOT / model["target"]})["model"]
+            if actual != prior[model["id"]]["sha256"]:
+                raise ValueError(f"downloaded model bytes differ from manifest: {model['id']}")
+        downloaded_models.append(model)
+    write_manifest(args.manifest, downloaded_models)
     if manual:
         print("\nManual downloads still required (no network access performed):")
         for model in manual:

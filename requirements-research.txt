@@ -1,0 +1,6 @@
+# Optional notebook conversion/export environment. Runtime alone does not need these.
+# Save the actual resolved package versions with each experiment (workflow does so).
+-r requirements-dev.txt
+pyarrow>=18.0
+onnx>=1.16
+onnxscript>=0.2

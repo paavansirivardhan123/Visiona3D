@@ -194,7 +194,7 @@ class TestGoalStatusAndConfig:
         runner._on_voice_transcript("I want to sit")
         tracker = runner._goal_tracker
         for _ in range(tracker.stable_frames):
-            text = tracker.update(_obs("chair", 1.0))
+            text = tracker.update(_obs("chair", 1.0), reachable=True, geometry_valid=True)
         assert text is not None
         assert runner._goal_line(tracker, _obs("chair", 1.0)) == "goal sit: reached"
 

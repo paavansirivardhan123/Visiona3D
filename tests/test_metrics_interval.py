@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from evaluation.metrics_interval import compute_interval_metrics
+from evaluation.metrics_interval import compute_interval_metrics, aggregate_interval_metrics
 
 
 def test_d7_coverage_width_score():
@@ -96,3 +96,32 @@ def test_d7_per_bin_and_per_tag():
     for bin_name in ["0-2m", "2-4m", "4-6m", "6+m"]:
         assert metrics["per_bin"][bin_name]["count"] == 1
         assert metrics["per_bin"][bin_name]["coverage"] == 1.0  # All inside
+
+
+def test_zero_bounds_and_one_sided_intervals_are_counted():
+    result = compute_interval_metrics(np.array([1., 2., 3.]), np.array([0., 1., -np.inf]),
+                                      np.array([2., np.inf, 4.]), tags={"scene": "glass"})
+    assert result["coverage"] == 1.0 and result["count"] == 3
+    assert result["finite_width_count"] == 1 and result["one_sided_count"] == 2
+    assert result["mean_width"] == np.inf and result["interval_score"] == np.inf
+    assert result["per_tag"]["scene"]["glass"]["count"] == 3
+
+
+def test_mask_does_not_bypass_truth_or_interval_validation():
+    result = compute_interval_metrics(np.array([1., 2., np.nan, 4.]), np.array([0., 4., 0., 0.]),
+                                      np.array([2., 3., 1., np.nan]), valid_mask=np.ones(4, bool))
+    assert result["coverage"] == 1.0 and result["count"] == 1
+    assert result["invalid_count"] == 3 and result["invalid_truth_count"] == 1
+    assert result["invalid_interval_count"] == 2
+    with pytest.raises(ValueError, match="nominal_coverage"):
+        compute_interval_metrics(np.ones(1), np.zeros(1), np.ones(1), nominal_coverage=1)
+    with pytest.raises(ValueError, match="shape"):
+        compute_interval_metrics(np.ones((1, 2)), np.zeros((2, 1)), np.ones((1, 2)))
+
+
+def test_aggregation_weights_observations_instead_of_frames():
+    one = compute_interval_metrics(np.array([1.]), np.array([2.]), np.array([3.]), tags={"route": "a"})
+    three = compute_interval_metrics(np.array([1., 1., 1.]), np.zeros(3), np.full(3, 2.), tags={"route": "a"})
+    result = aggregate_interval_metrics([one, three])
+    assert result["coverage"] == pytest.approx(0.75) and result["count"] == 4
+    assert result["per_tag"]["route"]["a"]["coverage"] == pytest.approx(0.75)

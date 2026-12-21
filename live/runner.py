@@ -17,7 +17,8 @@ change the model input size; they do not change the safety rules.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from collections import Counter, deque
 import json
 import math
 from pathlib import Path
@@ -67,6 +68,7 @@ from live.imaging import (
     processing_size,
     provenance_is_measured,
     scale_calibration,
+    FrameRectifier,
 )
 from live.source import SourceInfo, VideoSource, cv2_backend_note, parse_source
 from mapping.bev import build_bev
@@ -90,12 +92,16 @@ from perception.pipeline import PerceptionPipeline
 from perception.seg_backend import SegFormerBackend
 from perception.seg_fusion import MobileSAMBackend
 from perception.tracker import ObjectTracker
-from planning.astar import astar_plan
+from planning.astar import astar_plan, PathResult
 from planning.costmap import build_costmap
 from planning.guidance import compute_guidance
 from planning.targets import find_anchor_target, find_explore_target
-from scripts.plan_demo import _certified_mask_for_free_space, load_intrinsics_json
-from scripts.real_models_smoke import _yolo_weights, check_weights
+from live.artifacts import _certified_mask_for_free_space, load_intrinsics_json, _yolo_weights, check_weights
+from live.safety import GuidanceWatchdog, stop_guidance
+from live.telemetry import OptionalOutputWorker
+from live.metrics import RuntimeMetrics
+from live.diagnostics import FrameDiagnostics
+from calibration.runtime_bundle import RuntimeCalibrationContext, load_runtime_bundle, fingerprint_model_files, sha256_file
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_WEIGHTS = REPO_ROOT / "weights"
@@ -105,14 +111,12 @@ MAP_OBJECT_SPEED_MPS = 1.6  # TO TUNE ON REAL DATA: plausible target speed that 
 MAP_OBJECT_MAX_GATE_M = 8.0  # TO TUNE ON REAL DATA: upper bound for the rebinding gate
 MAP_OBJECT_TTL_S = 3.0  # TO TUNE ON REAL DATA: person marker disappears after this long unseen
 MAP_OBJECT_EXPIRING_CLASSES = frozenset({"person"})
+MAX_PENDING_GOAL_EVENTS = 256
+MAX_VOICE_ERROR_KEYS = 256
+MAX_EVENT_TEXT_CHARS = 2048
 
-PROFILE_SIZES = {
-    # (segmentation input, depth input). Both are reduced model inputs, not
-    # frame sizes; the safety pipeline still runs at the processing resolution.
-    "fast": (256, 266),
-    "balanced": (320, 364),
-    "quality": (512, 518),
-}
+from live.model_setup import PROFILE_SIZES
+
 PROFILES = tuple(PROFILE_SIZES)
 
 
@@ -125,11 +129,25 @@ class LiveConfig:
     pitch_deg: float = 15.0  # TO TUNE ON REAL DATA
     proc_width: int = DEFAULT_PROC_WIDTH  # TO TUNE ON REAL DATA
     profile: str = "fast"
+    device: str = "cpu"
+    cpu_threads: int | None = None
+    parallel_inference: bool = False
+    warmup_frames: int = 0
+    unified_checkpoint: str | None = None
+    unified_base_weights: str | None = None
+    ground_memory: bool = False
+    ground_memory_planning: bool = False
+    record_frames: bool = False
+    movement_confirmations: int = 2
     weights_dir: str | Path = DEFAULT_WEIGHTS
     depth_variant: str = "indoor"
     floor_threshold: float = DEFAULT_FLOOR_THRESHOLD
     fusion_config_json: str | None = None
     conformal_depth_json: str | None = None
+    calibration_bundle_json: str | None = None
+    demo: bool = False
+    max_frame_age_s: float = 1.0  # TO TUNE ON REAL DATA, capture-to-guidance budget
+    max_map_cells: int = 50000
     goal_text: str | None = None
     goal_class: str | None = None
     goal_model: str | None = None
@@ -144,6 +162,7 @@ class LiveConfig:
     headless: bool = False
     out_video: str | None = None
     map_png: str | None = None
+    summary_json: str | None = None
     video_fps: float = 4.0
     max_frames: int | None = None
     start_frame: int = 0
@@ -154,6 +173,54 @@ class LiveConfig:
     camera_height: int | None = None
 
     def validate(self) -> None:
+        from perception.execution import InferenceExecutionConfig
+        from live.output_paths import validate_runtime_paths
+        InferenceExecutionConfig(self.device, self.cpu_threads)
+        for name, minimum in (("proc_width", 160), ("start_frame", 0), ("grid_every", 1),
+                              ("arrival_stable_frames", 1), ("max_map_cells", 100)):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+                raise ValueError(f"{name} must be an integer >= {minimum}")
+        for name in ("max_frames", "camera_width", "camera_height"):
+            value = getattr(self, name)
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
+                raise ValueError(f"{name} must be a positive integer or None")
+        if self.intrinsics_json and self.hfov_deg is not None:
+            raise ValueError("pass either intrinsics_json or hfov_deg, not both")
+        if self.hfov_deg is not None and (not math.isfinite(self.hfov_deg) or not 0 < self.hfov_deg < 180):
+            raise ValueError("hfov_deg must be finite and in (0, 180)")
+        if self.depth_variant not in ("indoor", "outdoor"):
+            raise ValueError("depth_variant must be indoor or outdoor")
+        if not math.isfinite(self.arrival_distance_m) or self.arrival_distance_m <= 0:
+            raise ValueError("arrival_distance_m must be finite and positive")
+        validate_runtime_paths(self)
+        if not isinstance(self.ground_memory_planning, bool):
+            raise ValueError("ground_memory_planning must be boolean")
+        if self.ground_memory_planning and not self.ground_memory:
+            raise ValueError("ground_memory_planning requires ground_memory")
+        if isinstance(self.movement_confirmations, bool) or not isinstance(self.movement_confirmations, int) or not 1 <= self.movement_confirmations <= 5:
+            raise ValueError("movement_confirmations must be an integer in [1, 5]")
+        if self.unified_base_weights and not self.unified_checkpoint:
+            raise ValueError("unified_base_weights requires unified_checkpoint")
+        if self.unified_checkpoint:
+            if not self.demo:
+                raise ValueError("unified checkpoints are experimental and require --demo")
+            if self.fusion_config_json or self.calibration_bundle_json or self.conformal_depth_json:
+                raise ValueError("unified experiments require their own validation; existing fusion/calibration artifacts cannot be reused")
+        if self.cpu_threads is not None and (isinstance(self.cpu_threads, bool) or not isinstance(self.cpu_threads, int) or self.cpu_threads < 1):
+            raise ValueError("cpu_threads must be positive or None")
+        if isinstance(self.warmup_frames, bool) or not isinstance(self.warmup_frames, int) or not 0 <= self.warmup_frames <= 20:
+            raise ValueError("warmup_frames must be in [0, 20]")
+        if not math.isfinite(self.mount_height_m) or not 0.2 <= self.mount_height_m <= 3.0:
+            raise ValueError("mount_height_m must be finite and in [0.2, 3.0]")
+        if not math.isfinite(self.pitch_deg) or not -60 <= self.pitch_deg <= 60:
+            raise ValueError("pitch_deg must be finite and in [-60, 60]")
+        if not math.isfinite(self.video_fps) or self.video_fps <= 0:
+            raise ValueError("video_fps must be finite and positive")
+        if not math.isfinite(self.max_frame_age_s) or not 0.05 <= self.max_frame_age_s <= 5.0:
+            raise ValueError("max_frame_age_s must be finite and in [0.05, 5]")
+        if self.max_map_cells < 100:
+            raise ValueError("max_map_cells must be at least 100")
         if self.profile not in PROFILE_SIZES:
             raise ValueError(
                 f"profile must be one of {PROFILES}, got {self.profile!r}"
@@ -202,6 +269,7 @@ class FrameResult:
     goal_line: str = ""
     goal_candidate: ObjectAnchor | None = None
     goal_complete: bool = False
+    ground_history: Any = None
 
 
 def _grid_counts(grid: np.ndarray) -> dict[str, int]:
@@ -229,7 +297,30 @@ class LiveRunner:
     """Owns sources, workers, DB and HUD for one live session."""
 
     def __init__(self, config: LiveConfig) -> None:
+        try:
+            self._initialize(config)
+        except Exception:
+            # Partial startup must release devices even on invalid artifacts.
+            for name in ("pipeline", "speech", "db", "source"):
+                obj = getattr(self, name, None)
+                closer = getattr(obj, "stop" if name == "speech" else "release" if name == "source" else "close", None)
+                if closer is not None:
+                    try:
+                        closer()
+                    except Exception:
+                        # Keep the startup error and continue releasing the
+                        # remaining resources acquired before initialization.
+                        pass
+            raise
+
+    def _initialize(self, config: LiveConfig) -> None:
+        setup_started = time.perf_counter()
         config.validate()
+        self.metrics = RuntimeMetrics()
+        self._diagnostics = FrameDiagnostics() if config.record_frames else None
+        self._recorded_source_sha256 = None
+        self._warmup_report = None
+        self._errors = deque(maxlen=256)
         self.config = config
         self.profile = str(config.profile)
         self.seg_input, self.depth_input = PROFILE_SIZES[self.profile]
@@ -272,76 +363,107 @@ class LiveRunner:
             height=config.camera_height,
         )
         self.info = self._open_source()
+        if config.record_frames and not self.info.is_camera and Path(self.info.label).is_file():
+            self._recorded_source_sha256 = sha256_file(self.info.label)
         self.processing = processing_size(
             self.info.width, self.info.height, config.proc_width
         )
         self.proc_w = self.processing.width
         self.proc_h = self.processing.height
         self.K, self.intrinsics_provenance = self._resolve_intrinsics()
+        camera_payload = (json.loads(Path(config.intrinsics_json).read_text(encoding="utf-8"))
+                          if config.intrinsics_json else {})
+        self._rectifier = FrameRectifier(self.K, camera_payload.get("distortion", []))
         self.uncalibrated = not provenance_is_measured(self.intrinsics_provenance)
+        self._calibration = None
+        if not config.demo:
+            if self.uncalibrated or not config.calibration_bundle_json:
+                self.source.release()
+                raise ValueError("calibrated operation needs measured --intrinsics and --calibration-bundle; use --demo for an unvalidated visual prototype")
+            self._calibration = load_runtime_bundle(config.calibration_bundle_json, expected=self.calibration_context())
 
         self.seg_backend, self.depth_backend, self.detector_backend = (
             self._build_backends()
         )
         self.pipeline = PerceptionPipeline(
-            seg=self.seg_backend,
+            seg=None if getattr(self.seg_backend, "provides_joint_perception", False) else self.seg_backend,
             depth=self.depth_backend,
             detector=self.detector_backend,
             K=self.K,
             mount=self.mount,
             estimator=self.estimator,
             conformal_depth=self._load_depth_interval(),
-            floor_threshold=float(config.floor_threshold),
+            floor_threshold=(self._calibration.floor_threshold if self._calibration else float(config.floor_threshold)),
+            conformal_depth_is_scaled=self._calibration is not None,
+            parallel_inference=config.parallel_inference,
+            **({"joint_perception": self.seg_backend} if getattr(self.seg_backend, "provides_joint_perception", False) else {}),
         )
+        self._ground_memory = None
+        self._ground_memory_counts = Counter()
+        self._ground_planning_counts = Counter()
+        if config.ground_memory:
+            from perception.ground_memory import GroundMemory
+            self._ground_memory = GroundMemory(self.K)
 
-        self.db = LiveDatabase(
-            config.db_path,
-            enabled=bool(config.enable_db and config.db_path),
-        )
-        self.session_id = self.db.start_session(
-            source=self.info.label,
-            width=self.info.width,
-            height=self.info.height,
-            proc_width=self.proc_w,
-            proc_height=self.proc_h,
-            intrinsics={
-                "fx": float(self.K.fx),
-                "fy": float(self.K.fy),
-                "cx": float(self.K.cx),
-                "cy": float(self.K.cy),
-                "width": int(self.K.width),
-                "height": int(self.K.height),
-            },
-            intrinsics_provenance=self.intrinsics_provenance,
-            mount={
-                "height_m": float(self.mount.h_known),
-                "pitch_deg": float(self.mount.pitch_deg),
-            },
-            depth_variant=str(config.depth_variant),
-            profile=self.profile,
-            config=_json_safe(
-                {
-                    "proc_width": config.proc_width,
-                    "floor_threshold": config.floor_threshold,
-                    "goal_text": config.goal_text,
-                    "goal_class": config.goal_class,
-                    "goal_interpreter": (
-                        f"gemini:{self._goal_agent.model}"
-                        if self._goal_agent is not None and self._goal_agent.available
-                        else "local"
-                    ),
-                    "goal_candidates": (
-                        list(self._goal_tracker.spec.candidates)
-                        if self._goal_tracker is not None
-                        else None
-                    ),
-                    "arrival_distance_m": config.arrival_distance_m,
-                    "arrival_stable_frames": config.arrival_stable_frames,
-                    "seg_input": self.seg_input,
-                    "depth_input": self.depth_input,
-                }
-            ),
-        )
+        try:
+            self.db = LiveDatabase(
+                config.db_path,
+                enabled=bool(config.enable_db and config.db_path),
+            )
+            self.session_id = self.db.start_session(
+                source=self.info.label,
+                width=self.info.width,
+                height=self.info.height,
+                proc_width=self.proc_w,
+                proc_height=self.proc_h,
+                intrinsics={
+                    "fx": float(self.K.fx),
+                    "fy": float(self.K.fy),
+                    "cx": float(self.K.cx),
+                    "cy": float(self.K.cy),
+                    "width": int(self.K.width),
+                    "height": int(self.K.height),
+                },
+                intrinsics_provenance=self.intrinsics_provenance,
+                mount={
+                    "height_m": float(self.mount.h_known),
+                    "pitch_deg": float(self.mount.pitch_deg),
+                },
+                depth_variant=str(config.depth_variant),
+                profile=self.profile,
+                config=_json_safe(
+                    {
+                        "proc_width": config.proc_width,
+                        "floor_threshold": config.floor_threshold,
+                        "goal_text": config.goal_text,
+                        "goal_class": config.goal_class,
+                        "goal_interpreter": (
+                            f"gemini:{self._goal_agent.model}"
+                            if self._goal_agent is not None and self._goal_agent.available
+                            else "local"
+                        ),
+                        "goal_candidates": (
+                            list(self._goal_tracker.spec.candidates)
+                            if self._goal_tracker is not None
+                            else None
+                        ),
+                        "arrival_distance_m": config.arrival_distance_m,
+                        "arrival_stable_frames": config.arrival_stable_frames,
+                        "seg_input": self.seg_input,
+                        "depth_input": self.depth_input,
+                    }
+                ),
+            )
+        except Exception as exc:  # optional storage must not disable navigation
+            old_db = getattr(self, "db", None)
+            if old_db is not None:
+                try:
+                    old_db.close()
+                except Exception:
+                    pass
+            self.db = LiveDatabase(enabled=False)
+            self.session_id = None
+            self._errors.append(f"database unavailable: {type(exc).__name__}: {exc}")
         self.db_line = (
             f"db {Path(str(config.db_path)).name}"
             if self.session_id
@@ -351,12 +473,16 @@ class LiveRunner:
             self.db_line += f"#{self.session_id[:8]}"
 
         self.speech = None
+        self._speech_failed = False
         self._speech_enabled = bool(config.speech)
         if config.speech:
             from audio.speech import SpeechEngine
 
             self.speech = SpeechEngine()
         self.announcer = GuidanceAnnouncer(enabled=True)
+        from live.guidance_stability import GuidanceStabilizer
+        self._guidance_stability = GuidanceStabilizer(confirmations=config.movement_confirmations,
+                                                     max_age_s=config.max_frame_age_s)
 
         self._cond = threading.Condition()
         self._frame: tuple[int, float, np.ndarray] | None = None
@@ -368,11 +494,32 @@ class LiveRunner:
         self._result_seq = 0
         self._processed = 0
         self._capture_index = int(config.start_frame)
+        self._source_epoch = 0
+        self._frame_epoch = 0
+        self._processing_epoch = 0
+        self._last_processed_epoch = 0
+        self._trace_epoch = 0
         self._started_s = 0.0
+        self._capture_started_s = 0.0
         self._threads: list[threading.Thread] = []
         self._writer: cv2.VideoWriter | None = None
         self._last_written_seq = -1
-        self._errors: list[str] = []
+        self._decision_counts = Counter()
+        self._perception_status_counts = Counter()
+        self._latencies_ms = deque(maxlen=10000)
+        self.metrics.record("setup", (time.perf_counter() - setup_started) * 1000)
+        self._observation_count = 0
+        self._safety_lock = threading.RLock()
+        self._run_started = False
+        self._safety_reason: str | None = None
+        self._watchdog = GuidanceWatchdog(self._expire_guidance, config.max_frame_age_s)
+        self._outputs = OptionalOutputWorker(self._errors.append)
+
+    def calibration_context(self) -> RuntimeCalibrationContext:
+        from live.model_setup import calibration_context
+        return calibration_context(self.weights, self.config.depth_variant, self.profile, (self.proc_w, self.proc_h), self.config.intrinsics_json, self.mount.h_known, self.mount.pitch_deg, self.config.fusion_config_json,
+                                   device=self.config.device, cpu_threads=self.config.cpu_threads,
+                                   parallel_inference=self.config.parallel_inference)
 
     # ------------------------------------------------------------------
     # Setup helpers
@@ -410,52 +557,15 @@ class LiveRunner:
         )
 
     def _build_backends(self):
-        missing = check_weights(self.weights, self.config.depth_variant)
-        if missing:
-            lines = [
-                f"  - {item['model']} (expected at {item['expected_path']})"
-                for item in missing
-            ]
-            raise RuntimeError(
-                "real model weights are missing:\n"
-                + "\n".join(lines)
-                + "\nFetch them with: python scripts/fetch_models.py --yes"
-            )
-        depth_dir = (
-            self.weights
-            / f"depth-anything-v2-metric-{self.config.depth_variant}-small"
-        )
-        seg = SegFormerBackend(
-            weights_dir=self.weights / "segformer-b0-ade",
-            input_size=self.seg_input,
-        )
-        depth = DepthAnythingBackend(
-            variant=self.config.depth_variant,
-            weights_dir=depth_dir,
-            input_size=self.depth_input,
-        )
-        detector = YoloDetectorBackend(weights=_yolo_weights(self.weights))
-        if self.config.fusion_config_json:
-            try:
-                fusion = load_tuned_fusion_config(
-                    self.config.fusion_config_json, allow_fake=False
-                )
-            except FusionConfigError as exc:
-                raise ValueError(f"fusion config error: {exc}") from exc
-            if fusion.enabled:
-                sam = MobileSAMBackend(
-                    checkpoint=self.weights / "mobile-sam" / "mobile_sam.pt"
-                )
-                errors = sam.preflight()
-                if errors:
-                    raise RuntimeError(
-                        "tuned fusion is enabled but MobileSAM is not ready: "
-                        + "; ".join(errors)
-                    )
-                seg = wrap_seg_with_fusion(seg, sam, fusion)
-        return seg, depth, detector
+        from live.model_setup import build_backends
+        return build_backends(self.weights, self.config.depth_variant, self.profile, self.config.fusion_config_json,
+                              device=self.config.device, cpu_threads=self.config.cpu_threads,
+                              unified_checkpoint=self.config.unified_checkpoint,
+                              unified_base_weights=self.config.unified_base_weights)
 
     def _load_depth_interval(self):
+        if self._calibration is not None:
+            return self._calibration.depth.model
         if not self.config.conformal_depth_json:
             return None
         try:
@@ -472,15 +582,24 @@ class LiveRunner:
     def _capture_camera_loop(self) -> None:
         try:
             while not self._stop.is_set():
+                capture_ts = time.monotonic()
                 frame = self.source.read()
+                self.metrics.record("source_read", (time.monotonic() - capture_ts) * 1000)
                 if frame is None:
                     self._errors.append("camera returned no frame")
+                    self._capture_failed = True
+                    self._issue_stop("camera disconnected or returned no frame")
                     break
+                resize_started = time.perf_counter()
                 frame = self._resize(frame)
+                self.metrics.record("resize", (time.perf_counter() - resize_started) * 1000)
                 with self._cond:
-                    self._frame = (self._capture_index + 1, time.monotonic(), frame)
+                    self._frame = (self._capture_index + 1, capture_ts, frame)
                     self._capture_index += 1
                     self._cond.notify()
+        except Exception as exc:
+            self._capture_failed = True
+            self._report_worker_failure("capture", exc)
         finally:
             with self._cond:
                 self._capture_done = True
@@ -496,28 +615,42 @@ class LiveRunner:
         index = int(self.config.start_frame)
         frame_period = 1.0 / max(self.info.fps, 1e-3)
         next_ts = time.monotonic()
+        empty_after_rewind = False
         try:
             while not self._stop.is_set():
+                capture_ts = time.monotonic()
                 frame = self.source.read()
+                self.metrics.record("source_read", (time.monotonic() - capture_ts) * 1000)
                 if frame is None:
+                    if self._stop.is_set():
+                        break
                     if self.config.loop:
-                        self.source.rewind()
-                        index = 0
+                        if empty_after_rewind:
+                            raise RuntimeError("looping source is empty or returned no frame after rewind")
+                        self._rewind_video()
+                        empty_after_rewind = True
                         next_ts = time.monotonic()
                         continue
                     break
+                empty_after_rewind = False
                 index += 1
+                resize_started = time.perf_counter()
                 frame = self._resize(frame)
+                self.metrics.record("resize", (time.perf_counter() - resize_started) * 1000)
                 with self._cond:
-                    self._frame = (index, time.monotonic(), frame)
+                    self._frame = (index, capture_ts, frame)
+                    self._frame_epoch = self._source_epoch
                     self._capture_index = index
                     self._cond.notify_all()
                 next_ts += frame_period
                 delay = next_ts - time.monotonic()
                 if delay > 0.0:
-                    time.sleep(delay)
+                    self._stop.wait(delay)
                 else:
                     next_ts = time.monotonic()
+        except Exception as exc:
+            self._capture_failed = True
+            self._report_worker_failure("file capture", exc)
         finally:
             with self._cond:
                 self._capture_done = True
@@ -527,12 +660,20 @@ class LiveRunner:
         try:
             while not self._stop.is_set():
                 with self._cond:
-                    while self._frame is None and not self._capture_done:
+                    while self._frame is None and not self._capture_done and not self._stop.is_set():
                         self._cond.wait(0.1)
                     item = self._frame
+                    epoch = self._frame_epoch
                     self._frame = None
                     if item is None:
                         break
+                if epoch != self._source_epoch:
+                    continue
+                if time.monotonic() - item[1] >= self.config.max_frame_age_s:
+                    self._issue_stop("pending camera frame expired before inference")
+                    self.metrics.record("discarded_pending_frame_age", (time.monotonic() - item[1]) * 1000)
+                    continue
+                self._prepare_source_epoch(epoch)
                 self._process_and_publish(item[0], item[1], item[2])
                 if self._max_reached():
                     self._stop.set()
@@ -551,36 +692,65 @@ class LiveRunner:
         print(f"[ERROR] {message}", flush=True)
         traceback.print_exc()
         self._stop.set()
-        try:
-            self.speech.speak("Navigation stopped because of an internal error.", emergency=True)
-        except Exception as speech_exc:  # never let reporting raise
-            self._errors.append(f"speech: {type(speech_exc).__name__}: {speech_exc}")
+        self._issue_stop(message)
 
     def _process_file_loop(self) -> None:
         index = int(self.config.start_frame)
         frame_period = 1.0 / max(self.info.fps, 1e-3)
+        empty_after_rewind = False
         try:
             while not self._stop.is_set():
+                started = time.monotonic()
                 frame = self.source.read()
+                self.metrics.record("source_read", (time.monotonic() - started) * 1000)
                 if frame is None:
+                    if self._stop.is_set():
+                        break
                     if self.config.loop:
-                        self.source.rewind()
-                        index = 0
+                        if empty_after_rewind:
+                            raise RuntimeError("looping source is empty or returned no frame after rewind")
+                        self._rewind_video()
+                        empty_after_rewind = True
                         continue
                     break
+                empty_after_rewind = False
                 index += 1
-                started = time.monotonic()
-                self._process_and_publish(index, started, self._resize(frame))
+                resize_started = time.perf_counter()
+                resized = self._resize(frame)
+                self.metrics.record("resize", (time.perf_counter() - resize_started) * 1000)
+                self._prepare_source_epoch(self._source_epoch)
+                self._process_and_publish(index, started, resized)
                 if self._max_reached():
                     break
                 if self.config.realtime:
                     elapsed = time.monotonic() - started
                     if elapsed < frame_period:
-                        time.sleep(frame_period - elapsed)
+                        self._stop.wait(frame_period - elapsed)
         except Exception as exc:  # report instead of dying silently
             self._report_worker_failure("perception", exc)
         finally:
             self._finished.set()
+
+    def _rewind_video(self) -> None:
+        # Revocation happens in capture; mutable model/motion state is reset
+        # later by its owning perception thread, after any old call returns.
+        with self._safety_lock:
+            self._source_epoch += 1
+            self._issue_stop("video restarted; waiting for fresh observations")
+        self.source.rewind()
+
+    def _prepare_source_epoch(self, epoch: int) -> None:
+        if epoch != self._last_processed_epoch:
+            self.pipeline.reset()
+            self.estimator = self.pipeline.estimator
+            self.tracker = ObjectTracker()
+            if self._ground_memory is not None:
+                self._ground_memory.reset("video_restart")
+            with self._goal_lock:
+                if self._goal_tracker is not None:
+                    self._goal_tracker.update(None)
+            self._last_processed_epoch = epoch
+        self._processing_epoch = epoch
 
     def _resize(self, frame: np.ndarray) -> np.ndarray:
         if (frame.shape[1], frame.shape[0]) == (self.proc_w, self.proc_h):
@@ -598,15 +768,40 @@ class LiveRunner:
     # ------------------------------------------------------------------
 
     def _process_and_publish(self, index: int, capture_ts: float, frame_bgr: np.ndarray) -> None:
+        if getattr(self, "_closed", False) or self._stop.is_set():
+            return
         started = time.perf_counter()
+        source_epoch = self._processing_epoch
+        self.metrics.record("read_start_to_processing", max(0.0, time.monotonic() - capture_ts) * 1000)
+        rectify_started = time.perf_counter()
+        frame_bgr, _ = self._rectifier.rectify(frame_bgr)
         rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-        outputs = self.pipeline.run(rgb)
+        self.metrics.record("rectify_rgb", (time.perf_counter() - rectify_started) * 1000)
+        # Live capture must not spend another geometry/planning pass on model
+        # results that already missed their deadline. Offline, every-frame
+        # playback deliberately retains full work for reproducible benchmarks.
+        pipeline_options = {"image_support_mask": self._rectifier.valid_mask}
+        if self.info.is_camera or self.config.realtime:
+            pipeline_options["deadline_s"] = capture_ts + self.config.max_frame_age_s
+        outputs = self.pipeline.run(rgb, **pipeline_options)
+        for stage, ms in outputs.timings.items():
+            self.metrics.record("perception_" + stage, ms)
+        for stage, status in outputs.statuses.items():
+            # Exception messages may contain per-frame data: aggregate codes,
+            # never retain unbounded strings as counter keys.
+            code = ":".join(str(status).split(":")[:2])
+            key = f"{stage}:{code}"
+            if key not in self._perception_status_counts and len(self._perception_status_counts) >= 128:
+                key = "other_status"
+            self._perception_status_counts[key] += 1
+        ground_history = self._observe_ground(rgb, outputs, index, capture_ts)
+        navigation_started = time.perf_counter()
         labels = None
         observations: list[ObjectAnchor] = []
         bev_grid = None
         path_cells: list[tuple[int, int]] = []
         target_cell = None
-        guidance = None
+        guidance = stop_guidance("segmentation or metric geometry unavailable")
         nearest: dict = {}
         plane_normal = None
         statuses = dict(outputs.statuses)
@@ -616,7 +811,7 @@ class LiveRunner:
             pending_events = self._pending_goal_events
             self._pending_goal_events = []
         for event_ts, event_kind, event_text in pending_events:
-            self.db.log_event(self.session_id, index, event_ts, event_kind, event_text)
+            self._log_event(self.session_id, index, event_ts, event_kind, event_text)
         goal_candidate: ObjectAnchor | None = None
         arrival_text: str | None = None
 
@@ -637,6 +832,10 @@ class LiveRunner:
                 pessimistic_pointmap=outputs.pessimistic_pointmap_g,
                 cfg=self.map_cfg,
             )
+            if self.config.ground_memory_planning:
+                bev.grid, statuses["ground_memory"] = self._constrain_ground_bev(
+                    bev.grid, ground_history, outputs, index, capture_ts
+                )
             bev_grid = bev.grid
             nearest = nearest_obstacle_telemetry(
                 outputs.lift.point_map_g,
@@ -668,10 +867,9 @@ class LiveRunner:
                     goal_unreachable = target_cell is None
             if target_cell is None and not goal_unreachable:
                 target_cell = find_explore_target(costmap, (start_c, start_r))
-            path_res = astar_plan(
-                costmap,
-                (start_c, start_r),
-                (start_c, start_r) if target_cell is None else target_cell,
+            path_res = (
+                PathResult("NO_TARGET", [], [], math.inf, 0.0, [], 0.0)
+                if target_cell is None else astar_plan(costmap, (start_c, start_r), target_cell)
             )
             path_cells = list(path_res.path)
             guidance = compute_guidance(
@@ -679,36 +877,58 @@ class LiveRunner:
                 path_result=path_res,
                 points_g=outputs.lift.point_map_g,
                 certified_floor_mask=certified,
+                floor_label_mask=labels == 1,
+                veto_mask=vetoed,
                 plane_inlier_ratio=outputs.lift.plane_fit.inlier_ratio,
                 plane_status=outputs.lift.plane_fit.status.value,
                 scale_status=outputs.lift.scale_result.status,
                 nearest_obstacle=nearest,
+                require_obstacle_interval=not self.config.demo,
             )
             if goal_unreachable:
                 guidance.reasons.append("goal object is not reachable in this frame")
             plane_normal = self._plane_normal(outputs)
         else:
             statuses["frame"] = "no lift or segmentation; map unavailable"
+            assign_track_ids([], frame_bgr, self.tracker)
 
-        self._update_trace(frame_bgr, outputs, ts=self._trace_time(index, capture_ts))
-        if bev_grid is not None and labels is not None and outputs.lift is not None:
-            self._record_map_zones(
-                bev_grid, labels, outputs.lift.point_map_g, observations
-            )
+        self.metrics.record("mapping_tracking_planning", (time.perf_counter() - navigation_started) * 1000)
+        age = time.monotonic() - capture_ts
+        if not math.isfinite(age) or age < 0.0 or age >= self.config.max_frame_age_s:
+            guidance = stop_guidance(f"frame expired: capture age {age:.2f} s exceeds {self.config.max_frame_age_s:.2f} s")
+        elif getattr(self, "_capture_failed", False):
+            guidance = stop_guidance("camera capture failed")
+        elif source_epoch != self._source_epoch:
+            guidance = stop_guidance("video restarted during perception")
+        elif self.config.speech and (self._speech_failed or self.speech is not None and not self.speech.available):
+            guidance = stop_guidance("speech output unavailable")
+        elif any(str(statuses.get(stage, "")).startswith(("error", "invalid", "skipped"))
+                 for stage in ("seg", "depth", "detector", "lift", "conformal")):
+            guidance = stop_guidance("required perception or uncertainty stage failed")
+        elif self.config.ground_memory_planning and statuses.get("ground_memory") != "OK":
+            guidance = stop_guidance("ground memory constraint unavailable")
 
         if goal_tracker is not None and goal_tracker.active:
-            with self._goal_lock:
+            with self._safety_lock, self._goal_lock:
                 if self._goal_tracker is goal_tracker:
-                    arrival_text = goal_tracker.update(goal_candidate)
-            if arrival_text is not None:
-                self.db.log_event(
-                    self.session_id, index, time.time(), "goal_arrival", arrival_text
-                )
-                print(f"  [Goal] {arrival_text}")
-                self._speak_text(arrival_text, priority=True, bypass_cooldown=True)
+                    arrival_text = goal_tracker.update(
+                        goal_candidate,
+                        reachable=target_cell is not None and path_res.status == "OK" and not goal_unreachable,
+                        geometry_valid=(guidance.decision in ("GUIDE", "CAUTION")
+                                        and time.monotonic() - capture_ts < self.config.max_frame_age_s
+                                        and source_epoch == self._source_epoch
+                                        and not self._stop.is_set() and not getattr(self, "_closed", False)
+                                        and not getattr(self, "_capture_failed", False)),
+                    )
+                if arrival_text is not None:
+                    self._log_event(self.session_id, index, time.time(), "goal_arrival", arrival_text)
+                    print(f"  [Goal] {arrival_text}")
+                    self._speak_text(arrival_text, priority=True, bypass_cooldown=True,
+                                     expires_at=capture_ts + self.config.max_frame_age_s)
         goal_line = self._goal_line(goal_tracker, goal_candidate)
 
         process_ms = (time.perf_counter() - started) * 1000.0
+        self.metrics.record("frame_processing", process_ms)
         processed_ts = time.time()
         decision = "NO_PERCEPTION" if guidance is None else guidance.decision
         heading = 0.0 if guidance is None else float(guidance.heading_deg)
@@ -719,43 +939,91 @@ class LiveRunner:
         )
         reasons = [] if guidance is None else list(guidance.reasons)
 
-        frame_id = self.db.log_frame(
-            self.session_id,
-            frame_index=index,
-            capture_ts=time.time() - (time.monotonic() - float(capture_ts)),
-            processed_ts=processed_ts,
-            process_ms=process_ms,
-            decision=decision,
-            heading_deg=heading,
-            nearest_nominal_m=nearest.get("distance_nominal_m"),
-            nearest_lower_m=nearest.get("distance_lower_m"),
-            nearest_bearing_deg=nearest.get("bearing_deg"),
-            grid_counts=grid_counts,
-            statuses=statuses,
-            timings=outputs.timings,
-            reasons=reasons,
-        )
-        self.db.log_objects(self.session_id, frame_id, index, observations)
-        if bev_grid is not None and index % int(self.config.grid_every) == 0:
-            self.db.save_bev(
+        with self._safety_lock:
+            if getattr(self, "_closed", False):
+                return
+            if self._stop.is_set() or getattr(self, "_capture_failed", False):
+                guidance = stop_guidance("capture or navigation session stopped")
+            if source_epoch != self._source_epoch:
+                guidance = stop_guidance("video restarted during perception")
+            if self.config.speech and self._speech_failed:
+                guidance = stop_guidance("speech output failed; restart after checking audio")
+            if guidance.decision in ("GUIDE", "CAUTION"):
+                if self._watchdog.renew(capture_ts):
+                    self._safety_reason = None
+                else:
+                    guidance = stop_guidance("frame expired before announcement")
+            guidance = self._guidance_stability.filter(guidance, capture_ts, now=time.monotonic())
+            if guidance.decision.startswith("STOP"):
+                self._watchdog.disarm()
+                self._safety_reason = guidance.reasons[0]
+            self._announce(guidance, observations, index, capture_ts=capture_ts)
+            if self.config.speech and self._speech_failed:
+                guidance = stop_guidance("speech output failed; restart after checking audio")
+                self._safety_reason = guidance.reasons[0]
+                self._watchdog.disarm()
+                self._guidance_stability.reset()
+                try:
+                    self.speech.invalidate_guidance()
+                except Exception:
+                    pass
+        self._decision_counts[guidance.decision] += 1
+        self._observation_count += len(observations)
+        self._latencies_ms.append((time.monotonic() - capture_ts) * 1000.0)
+        self.metrics.record("read_start_to_guidance_enqueue", self._latencies_ms[-1])
+        if self._diagnostics is not None:
+            self._diagnostics.record(frame_index=index, source_time_s=self._trace_time(index, capture_ts),
+                                     guidance=guidance, process_ms=process_ms,
+                                     capture_age_ms=self._latencies_ms[-1], statuses=statuses)
+        decision, heading, reasons = guidance.decision, float(guidance.heading_deg), list(guidance.reasons)
+        def persist_and_export() -> None:
+            if source_epoch != self._trace_epoch:
+                if self.trace is not None:
+                    self.trace.reset_reference()
+                self._map_objects.clear()
+                self._map_zones.clear()
+                self._trace_epoch = source_epoch
+            self._update_trace(frame_bgr, outputs, ts=self._trace_time(index, capture_ts))
+            if bev_grid is not None and labels is not None and outputs.lift is not None:
+                self._record_map_zones(bev_grid, labels, outputs.lift.point_map_g, observations)
+            frame_id = self.db.log_frame(
                 self.session_id,
-                frame_id,
+                frame_index=index,
+                capture_ts=time.time() - (time.monotonic() - float(capture_ts)),
+                processed_ts=processed_ts,
+                process_ms=process_ms,
+                decision=decision,
+                heading_deg=heading,
+                nearest_nominal_m=nearest.get("distance_nominal_m"),
+                nearest_lower_m=nearest.get("distance_lower_m"),
+                nearest_bearing_deg=nearest.get("bearing_deg"),
+                grid_counts=grid_counts,
+                statuses=statuses,
+                timings=outputs.timings,
+                reasons=reasons,
+            )
+            self.db.log_objects(self.session_id, frame_id, index, observations)
+            if bev_grid is not None and index % int(self.config.grid_every) == 0:
+                self.db.save_bev(
+                    self.session_id,
+                    frame_id,
+                    index,
+                    processed_ts,
+                    self.map_cfg,
+                    bev_grid,
+                )
+
+            self._write_map_image(
                 index,
-                processed_ts,
-                self.map_cfg,
                 bev_grid,
+                decision,
+                heading,
+                nearest,
+                observations,
+                ts=self._trace_time(index, capture_ts),
             )
 
-        self._announce(guidance, observations, index)
-        self._write_map_image(
-            index,
-            bev_grid,
-            decision,
-            heading,
-            nearest,
-            observations,
-            ts=self._trace_time(index, capture_ts),
-        )
+        self._outputs.submit(persist_and_export)
 
         status_line = self._status_line(statuses, outputs)
         with self._result_lock:
@@ -782,18 +1050,89 @@ class LiveRunner:
                 goal_complete=bool(
                     goal_tracker is not None and not goal_tracker.active
                 ),
+                ground_history=ground_history,
             )
             self._processed += 1
 
     def _start_cell(self, costmap) -> tuple[int, int]:
-        start_c, start_r = world_to_cell(0.0, 0.0, self.map_cfg)
-        if costmap.is_passable(start_r, start_c):
-            return start_c, start_r
-        for y_fwd in np.arange(0.1, 3.0, self.map_cfg.res):
-            tc, tr = world_to_cell(0.0, float(y_fwd), self.map_cfg)
-            if costmap.is_passable(tr, tc):
-                return tc, tr
-        return start_c, start_r
+        # Never teleport across unknown or blocked near-field space.
+        return world_to_cell(0.0, 0.0, self.map_cfg)
+
+    def _observe_ground(self, rgb, outputs, index, capture_ts):
+        """Observe owned copies; only the explicit conservative veto uses history."""
+        observer = self._ground_memory
+        if observer is None:
+            return None
+        started = time.perf_counter()
+        def copy_or_none(value):
+            return None if value is None else np.array(value, copy=True)
+        try:
+            if outputs.lift is None or outputs.certified_final is None or outputs.seg is None:
+                observer.reset(reason="perception unavailable")
+                self._ground_memory_counts["perception_unavailable"] += 1
+                return None
+            result = observer.update(
+                rgb.copy(), np.array(outputs.lift.scaled_depth, copy=True),
+                np.array(outputs.certified_final, dtype=bool, copy=True),
+                self._trace_time(index, capture_ts),
+                sky_mask=copy_or_none(outputs.seg.sky_mask),
+                detector_veto=copy_or_none(outputs.detector_veto),
+                image_support_mask=copy_or_none(self._rectifier.valid_mask),
+                geometry_valid=(all(outputs.statuses.get(stage) == "OK" for stage in ("seg", "depth", "detector", "lift", "scale", "conformal"))
+                                and 0 <= time.monotonic() - capture_ts < self.config.max_frame_age_s
+                                and self._processing_epoch == self._source_epoch
+                                and not self._stop.is_set() and not getattr(self, "_capture_failed", False)),
+                scale_factor=float(outputs.lift.scale_result.s))
+            code = str(result.motion_status)[:64]
+            if code not in self._ground_memory_counts and len(self._ground_memory_counts) >= 64:
+                code = "other_status"
+            self._ground_memory_counts[code] += 1
+            return result
+        except Exception as exc:
+            try:
+                observer.reset(reason="observer error")
+            except Exception:
+                pass
+            self._ground_memory_counts["observer_error"] += 1
+            self._errors.append(f"ground observer: {type(exc).__name__}: {exc}")
+            return None
+        finally:
+            self.metrics.record("ground_memory_observer", (time.perf_counter() - started) * 1000)
+
+    def _constrain_ground_bev(self, grid, history, outputs, index, capture_ts):
+        """History can only remove traversability, before costmap inflation."""
+        started = time.perf_counter()
+        try:
+            from mapping.ground_memory import apply_ground_memory_veto
+            age = time.monotonic() - capture_ts
+            if math.isfinite(age) and age >= self.config.max_frame_age_s:
+                # Expiry is an expected STOP condition on a slow device,
+                # recorded separately from malformed evidence or model errors.
+                self._ground_planning_counts["expired_frames"] += 1
+                return np.full_like(grid, CELL_UNKNOWN), "skipped:ground_memory:frame expired"
+            if not math.isfinite(age) or age < 0:
+                raise ValueError("invalid host age before ground memory planning")
+            if history is None:
+                raise ValueError("ground observation unavailable")
+            result = apply_ground_memory_veto(
+                grid, history, plane_normal_c=outputs.lift.plane_fit.n,
+                mount_height_m=self.mount.h_known, cfg=self.map_cfg,
+                timestamp_s=self._trace_time(index, capture_ts),
+            )
+            self._ground_planning_counts["evaluated_frames"] += 1
+            self._ground_planning_counts["vetoed_cells"] += result.vetoed_cells
+            self._ground_planning_counts["eligible_points"] += result.eligible_points
+            if result.vetoed_cells:
+                self._ground_planning_counts["constrained_frames"] += 1
+            return result.grid, "OK"
+        except Exception as exc:
+            # A requested constraint must never disappear silently and release
+            # a route. Malformed history invalidates this frame's planning.
+            self._ground_planning_counts["rejected_frames"] += 1
+            self._errors.append(f"ground memory planning: {type(exc).__name__}: {exc}")
+            return np.full_like(grid, CELL_UNKNOWN), "error:ground_memory:unavailable"
+        finally:
+            self.metrics.record("ground_memory_planning", (time.perf_counter() - started) * 1000)
 
     def _plane_normal(self, outputs) -> np.ndarray | None:
         plane = outputs.lift.plane_fit
@@ -890,6 +1229,9 @@ class LiveRunner:
             objects=ok_anchors,
         )
         merge_zone_votes(store, votes)
+        limit = getattr(self.config, "max_map_cells", 50000)
+        while len(store) > limit:
+            del store[next(iter(store))]
 
     def _expire_map_objects(self, now: float) -> None:
         """Forget person markers that have not been re-detected for a while.
@@ -909,6 +1251,8 @@ class LiveRunner:
         ]
         for key in stale:
             del store[key]
+        while len(store) > 5000:
+            del store[min(store, key=lambda key: store[key].last_seen)]
 
     @staticmethod
     def _free_marker_key(
@@ -1068,8 +1412,26 @@ class LiveRunner:
         parts.append(f"{self.proc_w}x{self.proc_h} {self.profile}")
         return "  |  ".join(parts)
 
-    def _announce(self, guidance, observations: list[ObjectAnchor], index: int) -> None:
+    def _log_event(self, *args) -> None:
+        worker = getattr(self, "_outputs", None)
+        if worker is not None:
+            worker.submit(lambda: self.db.log_event(*args))
+
+    def _expire_guidance(self) -> None:
+        self._issue_stop("guidance expired while waiting for fresh perception")
+
+    def _issue_stop(self, reason: str) -> None:
+        """Independent of inference, telemetry and GUI; can run on watchdog."""
+        with self._safety_lock:
+            self._safety_reason = reason
+            self._watchdog.disarm()
+            self._guidance_stability.reset()
+            self._speak_text("Stop. " + reason + ".", emergency=True)
+
+    def _announce(self, guidance, observations: list[ObjectAnchor], index: int, *, capture_ts: float | None = None) -> None:
         now = time.monotonic()
+        if guidance is None:
+            guidance = stop_guidance("perception unavailable")
         announcement = self.announcer.update(guidance, now)
         if (
             announcement is None
@@ -1079,22 +1441,36 @@ class LiveRunner:
             announcement = self.announcer.object_alert(observations, now)
         if announcement is None:
             return
-        self.db.log_event(
+        if announcement.kind in ("guide", "caution") and self.speech is not None:
+            try:
+                self.speech.invalidate_guidance()
+            except Exception as exc:
+                self._speech_failed = True
+                self._errors.append(f"speech invalidation: {type(exc).__name__}: {exc}")
+                return
+        self._log_event(
             self.session_id, index, time.time(), announcement.kind, announcement.text
         )
-        self._speak(announcement)
+        self._speak(announcement, expires_at=(
+            capture_ts + self.config.max_frame_age_s
+            if capture_ts is not None and not announcement.emergency else None
+        ))
 
-    def _speak(self, announcement) -> None:
+    def _speak(self, announcement, *, expires_at: float | None = None) -> None:
         if self.speech is None or not self._speech_enabled:
             return
         try:
             self.speech.speak(
                 announcement.text,
                 priority=bool(announcement.priority),
-                bypass_cooldown=bool(announcement.emergency),
+                # GuidanceAnnouncer already applies change/repeat gates; the
+                # legacy number-stripping cooldown must not hide a new turn.
+                bypass_cooldown=bool(announcement.emergency or announcement.kind in ("guide", "caution")),
                 emergency=bool(announcement.emergency),
+                expires_at=expires_at,
             )
         except Exception as exc:  # noqa: BLE001 - TTS must never kill perception
+            self._speech_failed = True
             self._errors.append(f"speech: {type(exc).__name__}: {exc}")
 
     def _speak_text(
@@ -1104,6 +1480,7 @@ class LiveRunner:
         priority: bool = True,
         bypass_cooldown: bool = True,
         emergency: bool = False,
+        expires_at: float | None = None,
     ) -> None:
         if not text or self.speech is None or not self._speech_enabled:
             return
@@ -1113,8 +1490,10 @@ class LiveRunner:
                 priority=bool(priority),
                 bypass_cooldown=bool(bypass_cooldown),
                 emergency=bool(emergency),
+                expires_at=expires_at,
             )
         except Exception as exc:  # noqa: BLE001 - TTS must never kill perception
+            self._speech_failed = True
             self._errors.append(f"speech: {type(exc).__name__}: {exc}")
 
     def _goal_line(
@@ -1167,6 +1546,8 @@ class LiveRunner:
             )
 
     def _on_voice_transcript(self, text: str) -> None:
+        if getattr(self, "_closed", False):
+            return
         transcript = " ".join(str(text or "").split()).strip()
         if not transcript:
             return
@@ -1190,6 +1571,8 @@ class LiveRunner:
             stable_frames=self.config.arrival_stable_frames,
         )
         with self._goal_lock:
+            if getattr(self, "_closed", False):
+                return
             self._goal_tracker = tracker
         self._queue_goal_event(
             "goal_set", f"{transcript} -> {spec.candidates_text} [{source}]"
@@ -1228,7 +1611,10 @@ class LiveRunner:
 
     def _queue_goal_event(self, kind: str, text: str) -> None:
         with self._goal_lock:
-            self._pending_goal_events.append((time.time(), str(kind), str(text)))
+            if getattr(self, "_closed", False):
+                return
+            self._pending_goal_events.append((time.time(), str(kind)[:64], str(text)[:MAX_EVENT_TEXT_CHARS]))
+            del self._pending_goal_events[:-MAX_PENDING_GOAL_EVENTS]
 
     def _on_voice_listening(self, active: bool) -> None:
         self._voice_listening = bool(active)
@@ -1243,11 +1629,18 @@ class LiveRunner:
             self._errors.append(f"speech duck: {type(exc).__name__}: {exc}")
 
     def _on_voice_error(self, message: str) -> None:
+        message = str(message)[:MAX_EVENT_TEXT_CHARS]
         now = time.monotonic()
-        last = self._last_voice_error_s.get(message, 0.0)
-        if now - last < 10.0:  # TO TUNE ON REAL DATA
-            return
-        self._last_voice_error_s[message] = now
+        with self._goal_lock:
+            if getattr(self, "_closed", False):
+                return
+            last = self._last_voice_error_s.get(message)
+            if last is not None and now - last < 10.0:  # TO TUNE ON REAL DATA
+                return
+            self._last_voice_error_s.pop(message, None)
+            if len(self._last_voice_error_s) >= MAX_VOICE_ERROR_KEYS:
+                self._last_voice_error_s.pop(next(iter(self._last_voice_error_s)))
+            self._last_voice_error_s[message] = now
         self._errors.append(f"voice: {message}")
         self._speak_text(message, priority=True, bypass_cooldown=True)
 
@@ -1282,7 +1675,7 @@ class LiveRunner:
             tracker = self._goal_tracker
         if tracker is None:
             return
-        self.db.log_event(
+        self._log_event(
             self.session_id,
             self._last_index,
             time.time(),
@@ -1300,7 +1693,34 @@ class LiveRunner:
     # ------------------------------------------------------------------
 
     def run(self) -> dict:
+        with self._safety_lock:
+            if getattr(self, "_closed", False) or self._run_started:
+                raise RuntimeError("LiveRunner is a single session; create a new runner to restart")
+            self._run_started = True
+        try:
+            self._run_session()
+        finally:
+            self._stop.set()
+            self._issue_stop("navigation session ended")
+            self._close()
+        return self.summary()
+
+    def _run_session(self) -> None:
         self._started_s = time.monotonic()
+        if self.speech is not None and not self.speech.wait_ready(timeout_s=6.0):
+            if not self.config.demo:
+                self._close()
+                raise RuntimeError("spoken navigation unavailable: " + str(self.speech.error))
+            self._errors.append("demo audio unavailable: " + str(self.speech.error))
+        self._speak_text("Navigation starting. Remain stationary until fresh guidance is available.", priority=True)
+        self._watchdog.start()
+        if self.config.warmup_frames:
+            print(f"  warming models ({self.config.warmup_frames} frames); remain stationary", flush=True)
+            self._warmup_report = self.pipeline.warmup(
+                np.zeros((self.proc_h, self.proc_w, 3), np.uint8), iterations=self.config.warmup_frames)
+            self.metrics.record("warmup", self._warmup_report["total_ms"])
+            if self._warmup_report["errors"]:
+                raise RuntimeError("model warmup failed: " + "; ".join(self._warmup_report["errors"]))
         self._capture_index = int(self.config.start_frame)
         if self.config.out_video:
             out_path = Path(self.config.out_video)
@@ -1337,23 +1757,28 @@ class LiveRunner:
             self._threads.append(
                 threading.Thread(target=self._process_file_loop, daemon=True)
             )
+        self._capture_started_s = time.monotonic()
         for thread in self._threads:
             thread.start()
-        summary: dict = {}
-        try:
-            if self.config.headless:
-                self._headless_loop()
-            else:
-                self._display_loop()
-        finally:
-            summary = self.summary()
-            self._close()
-        return summary
+        if self.config.headless:
+            self._headless_loop()
+        else:
+            self._display_loop()
 
     def _print_header(self) -> None:
         print("Visiona3D live - RGB only")
+        print("  mode:        " + ("DEMO — unvalidated guidance" if self.config.demo else "runtime calibration matched; field validation still required"))
+        print(f"  frame expiry: {self.config.max_frame_age_s:.2f} s (TO TUNE ON REAL DATA)")
+        print(f"  movement confirmation: {self.config.movement_confirmations} fresh consistent frames; STOP/CAUTION immediate")
         print(f"  source:      {self.info.label} ({self.info.width}x{self.info.height} @ {self.info.fps:.1f} fps)")
         print(f"  processing:  {self.proc_w}x{self.proc_h} ({self.profile}, seg {self.seg_input}, depth {self.depth_input})")
+        print(f"  execution:   device {getattr(self.seg_backend, 'device', self.config.device)}, "
+              f"{'parallel' if self.config.parallel_inference else 'sequential'} model branches")
+        if self.config.unified_checkpoint:
+            print(f"  EXPERIMENT:  unified checkpoint {self.config.unified_checkpoint}; navigation quality is not established")
+        if self.config.ground_memory:
+            print("  ground history: " + ("conservative planning veto; never creates free space"
+                  if self.config.ground_memory_planning else "observation only; never used to authorize movement"))
         print(f"  intrinsics:  {self.intrinsics_provenance}")
         print(f"  mount:       height {self.mount.h_known:.2f} m, pitch {self.mount.pitch_deg:.1f} deg (TO TUNE ON REAL DATA)")
         print(f"  capture:     {cv2_backend_note()}")
@@ -1440,7 +1865,14 @@ class LiveRunner:
         cv2.destroyWindow(window)
 
     def _render(self, result: FrameResult) -> np.ndarray:
+        reason = getattr(self, "_safety_reason", None)
+        if reason:
+            result = replace(result, guidance=stop_guidance(reason), path_cells=[])
         view = hud.blend_segmentation(result.frame_bgr, result.labels)
+        history = result.ground_history
+        if history is not None and time.monotonic() - result.capture_ts >= self._ground_memory.config.ttl_s:
+            history = None
+        view = hud.draw_ground_history(view, history)
         view = hud.draw_objects(
             view,
             result.observations,
@@ -1469,10 +1901,13 @@ class LiveRunner:
             db_line=result.db_line,
             uncalibrated=self.uncalibrated,
             profile=self.profile,
+            history_line=("GROUND HISTORY: " + ("planning veto" if self.config.ground_memory_planning else "observation only") + " | " + str(history.motion_status)
+                          + " | hidden observations " + str(int(np.count_nonzero(history.previously_observed_occluded))))
+                         if history is not None else ("GROUND HISTORY: no fresh history" if self.config.ground_memory else ""),
         )
 
     def _fps(self) -> float:
-        elapsed = time.monotonic() - self._started_s
+        elapsed = time.monotonic() - (self._capture_started_s or self._started_s)
         return 0.0 if elapsed <= 0 else self._processed / elapsed
 
     def _latest_result(self) -> FrameResult | None:
@@ -1505,7 +1940,20 @@ class LiveRunner:
         print(f"  speech: {'on' if self._speech_enabled else 'off'}")
 
     def _close(self) -> None:
-        self._stop.set()
+        with self._safety_lock:
+            if getattr(self, "_closed", False):
+                return
+            self._closed = True
+            self._stop.set()
+            self._guidance_stability.reset()
+
+        def release(label, callback):
+            try:
+                callback()
+            except Exception as exc:
+                self._errors.append(f"{label} close: {type(exc).__name__}: {exc}")
+
+        release("watchdog", self._watchdog.close)
         with self._cond:
             self._cond.notify_all()
         voice = self._voice
@@ -1513,37 +1961,34 @@ class LiveRunner:
         self._voice_ready = False
         self._voice_listening = False
         if voice is not None:
-            try:
-                voice.stop()
-            except Exception as exc:  # noqa: BLE001
-                self._errors.append(f"voice stop: {type(exc).__name__}: {exc}")
+            release("voice", voice.stop)
+        close_pipeline = getattr(self.pipeline, "close", None)
+        if close_pipeline is not None:
+            release("pipeline", close_pipeline)
         for thread in self._threads:
-            thread.join(timeout=10.0)
+            if thread.ident is not None and thread is not threading.current_thread():
+                release("worker", lambda thread=thread: thread.join(timeout=1.0))
         if self._writer is not None:
-            self._writer.release()
+            release("video writer", self._writer.release)
             self._writer = None
         if self.speech is not None:
-            try:
-                self.speech.stop()
-            except Exception:  # noqa: BLE001
-                pass
+            release("speech wait", lambda: self.speech.wait_idle(timeout_s=1.5))
+            release("speech", self.speech.stop)
         with self._goal_lock:
             pending_events = self._pending_goal_events
             self._pending_goal_events = []
             last_index = self._last_index
         for event_ts, event_kind, event_text in pending_events:
-            self.db.log_event(
+            self._log_event(
                 self.session_id, last_index, event_ts, event_kind, event_text
             )
-        self.source.release()
-        self.db.close()
+        release("source", self.source.release)
+        release("optional outputs", lambda: self._outputs.close(finalizer=self.db.close))
 
     def summary(self) -> dict:
-        db_summary = (
-            self.db.session_summary(self.session_id)
-            if self.session_id
-            else {}
-        )
+        timing_summary = self.metrics.snapshot()
+        db_summary = {"decisions": dict(self._decision_counts), "objects": self._observation_count,
+                      "avg_process_ms": timing_summary.get("frame_processing", {}).get("mean_ms", 0.0)}
         with self._goal_lock:
             tracker = self._goal_tracker
         goal = (
@@ -1565,6 +2010,17 @@ class LiveRunner:
             "capture_size": [self.info.width, self.info.height],
             "processing_size": [self.proc_w, self.proc_h],
             "profile": self.profile,
+            "perception_stack": "experimental_unified" if self.config.unified_checkpoint else "separate_models",
+            "unified_checkpoint": self.config.unified_checkpoint,
+            "model_validation": "unified checkpoint navigation quality not established" if self.config.unified_checkpoint else "requires independent route validation",
+            "movement_confirmations": self.config.movement_confirmations,
+            "execution": {"requested_device": self.config.device,
+                          "resolved_device": str(getattr(self.seg_backend, "device", self.config.device)),
+                          "cpu_threads": getattr(self.seg_backend, "execution_report", {}).get("cpu_threads", self.config.cpu_threads),
+                          "parallel_inference": self.config.parallel_inference},
+            "timing_reference": "host source-read start; excludes unknown camera-driver/exposure buffering; speech enqueue is not audible onset",
+            "stage_latency": timing_summary,
+            "warmup": self._warmup_report,
             "goal": goal,
             "goal_interpreter": (
                 f"gemini:{self._goal_agent.model}"
@@ -1579,6 +2035,22 @@ class LiveRunner:
             "objects": db_summary.get("objects", 0),
             "avg_process_ms": round(db_summary.get("avg_process_ms", 0.0), 1),
             "errors": list(self._errors),
+            "demo": self.config.demo,
+            "calibration": self._calibration.provenance() if self._calibration else None,
+            "optional_output_jobs_dropped": self._outputs.dropped,
+            "optional_output_jobs_failed": getattr(self._outputs, "failed", 0),
+            "optional_output_reporter_failures": getattr(self._outputs, "reporter_failures", 0),
+            "optional_output_worker_running": bool(getattr(getattr(self._outputs, "_thread", None), "is_alive", lambda: False)()),
+            "perception_status_counts": dict(self._perception_status_counts),
+            "ground_memory": {"enabled": self.config.ground_memory, "mode": "observation_only",
+                              "motion_status_counts": dict(self._ground_memory_counts)},
+            "video_restarts": getattr(self, "_source_epoch", 0),
+            "frame_index_reference": "monotonic session frame index; video time is session index/fps across replays",
+            "capture_to_guidance_ms": {
+                "p50": float(np.percentile(self._latencies_ms, 50)) if self._latencies_ms else None,
+                "p95": float(np.percentile(self._latencies_ms, 95)) if self._latencies_ms else None,
+                "max": max(self._latencies_ms) if self._latencies_ms else None,
+            },
         }
         if self.trace is not None:
             result["trail"] = {
@@ -1589,6 +2061,13 @@ class LiveRunner:
                 "y_m": round(self.trace.y, 2),
                 "heading_deg": round(self.trace.heading_deg, 1),
             }
+        if self._diagnostics is not None:
+            result.update(self._diagnostics.snapshot())
+            result["recorded_source_sha256"] = self._recorded_source_sha256
+            result["frame_record_scope"] = "processed-frame guidance enqueue; excludes later watchdog/audio events; no images or audio recorded"
+        if self.config.ground_memory_planning:
+            result["ground_memory"]["mode"] = "conservative_planning_veto"
+            result["ground_memory"]["planning_counts"] = dict(self._ground_planning_counts)
         return result
 
 

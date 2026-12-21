@@ -161,7 +161,8 @@ def _ask_calibration(index: int) -> str | None:
 def questions() -> list[str]:
     """Ask the seven questions and return the equivalent CLI arguments."""
     print(HEADER)
-    args: list[str] = []
+    print("  Interactive start uses DEMO mode: calibration and route safety are unvalidated.")
+    args: list[str] = ["--demo"]
 
     mode = _ask_choice(
         1,

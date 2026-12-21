@@ -1,15 +1,32 @@
-"""Interval/uncertainty metrics for Visiona3D.
+"""Prediction interval metrics, including zero bounds and unbounded one-sided intervals.
 
-Computes coverage, mean width, mean relative width, coverage gap,
-and Gneiting-Raftery interval score.
+Coverage includes valid one-sided intervals. Their widths and interval scores are infinite;
+finite_width_count makes that distinction explicit rather than silently dropping them.
 """
-
 from __future__ import annotations
 
 from typing import Any, Optional
 import numpy as np
 
 from core.config import RANGE_BIN_EDGES
+
+_KEYS = ("coverage", "mean_width", "mean_rel_width", "coverage_gap", "interval_score")
+_BIN_NAMES = ("0-2m", "2-4m", "4-6m", "6+m")
+
+
+def _summary(gt, lo, hi, nominal):
+    if not len(gt):
+        return {**dict.fromkeys(_KEYS, float("nan")), "count": 0, "finite_width_count": 0,
+                "one_sided_count": 0}
+    inside = (gt >= lo) & (gt <= hi)
+    width = hi - lo
+    penalty = (2.0 / (1.0 - nominal)) * (np.maximum(lo - gt, 0) + np.maximum(gt - hi, 0))
+    coverage = float(inside.mean())
+    return {"coverage": coverage, "mean_width": float(width.mean()),
+            "mean_rel_width": float((width / gt).mean()), "coverage_gap": coverage - nominal,
+            "interval_score": float((width + penalty).mean()), "count": int(len(gt)),
+            "finite_width_count": int(np.isfinite(width).sum()),
+            "one_sided_count": int((~np.isfinite(lo) | ~np.isfinite(hi)).sum())}
 
 
 def compute_interval_metrics(
@@ -19,176 +36,87 @@ def compute_interval_metrics(
     nominal_coverage: float = 0.95,
     valid_mask: Optional[np.ndarray] = None,
     depths: Optional[np.ndarray] = None,
-    tags: Optional[dict[str, str]] = None,
+    tags: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
-    """Compute prediction interval metrics.
+    """Compute inclusive coverage, width and Gneiting-Raftery scores.
 
-    Args:
-        gt: Ground truth values (depth) of shape (N,) or (H, W).
-        pred_lo: Lower bound of prediction interval, same shape as gt.
-        pred_hi: Upper bound of prediction interval, same shape as gt.
-        nominal_coverage: Target coverage level (e.g., 0.95).
-        valid_mask: Optional boolean mask of valid GT.
-        depths: Optional depth values for per-bin metrics (same shape as gt).
-        tags: Optional dict with tag keys for per-tag metrics.
-
-    Returns:
-        Dict with keys:
-        - "coverage": fraction of GT inside [lo, hi] (inclusive bounds)
-        - "mean_width": mean(hi - lo)
-        - "mean_rel_width": mean((hi - lo) / gt)
-        - "coverage_gap": coverage - nominal_coverage
-        - "interval_score": Gneiting-Raftery score
-        - "per_bin": dict bin_name -> metrics (if depths provided)
-        - "per_tag": dict tag_key -> metrics (if tags provided)
+    Truth must be finite and positive; bounds must be non-NaN and ordered. Zero
+    lower bounds and an infinite upper/lower endpoint are valid. Invalid samples
+    are counted even when a caller supplies a validity mask. Shapes must match.
+    Tags may be scalar frame tags or arrays matching gt. Per-tag summaries group
+    each tag's values; they use the same validated observations as the total.
     """
-    gt_arr = np.asarray(gt, dtype=np.float64).ravel()
-    lo = np.asarray(pred_lo, dtype=np.float64).ravel()
-    hi = np.asarray(pred_hi, dtype=np.float64).ravel()
+    if not np.isfinite(nominal_coverage) or not 0 < nominal_coverage < 1:
+        raise ValueError("nominal_coverage must be between 0 and 1")
+    truth = np.asarray(gt, dtype=np.float64)
+    shape = truth.shape
 
-    if valid_mask is not None:
-        valid = np.asarray(valid_mask, dtype=bool).ravel()
-        gt_arr = gt_arr[valid]
-        lo = lo[valid]
-        hi = hi[valid]
-        if depths is not None:
-            depths = np.asarray(depths, dtype=np.float64).ravel()[valid]
-    else:
-        valid = np.isfinite(gt_arr) & np.isfinite(lo) & np.isfinite(hi) & (gt_arr > 0) & (lo > 0) & (hi > 0)
-        gt_arr = gt_arr[valid]
-        lo = lo[valid]
-        hi = hi[valid]
-        if depths is not None:
-            depths = np.asarray(depths, dtype=np.float64).ravel()[valid]
+    def matching(value, name, dtype=np.float64):
+        arr = np.asarray(value, dtype=dtype)
+        if arr.shape != shape:
+            raise ValueError(f"{name} shape {arr.shape} must match ground truth {shape}")
+        return arr.ravel()
 
-    if len(gt_arr) == 0:
-        return _empty_interval_metrics()
-
-    # Inclusive bounds: gt in [lo, hi]
-    inside = (gt_arr >= lo) & (gt_arr <= hi)
-    coverage = float(np.mean(inside))
-
-    width = hi - lo
-    mean_width = float(np.mean(width))
-    mean_rel_width = float(np.mean(width / gt_arr))
-
-    coverage_gap = coverage - nominal_coverage
-
-    # Gneiting-Raftery interval score
-    # IS = width + (2/alpha)*(lo - y)*1[y < lo] + (2/alpha)*(y - hi)*1[y > hi]
-    # where alpha = 1 - nominal_coverage
-    alpha = 1.0 - nominal_coverage
-    penalty_lo = (2.0 / alpha) * np.maximum(lo - gt_arr, 0.0)
-    penalty_hi = (2.0 / alpha) * np.maximum(gt_arr - hi, 0.0)
-    interval_score = float(np.mean(width + penalty_lo + penalty_hi))
-
-    result = {
-        "coverage": coverage,
-        "mean_width": mean_width,
-        "mean_rel_width": mean_rel_width,
-        "coverage_gap": coverage_gap,
-        "interval_score": interval_score,
-    }
-
-    # Per range bin metrics
-    if depths is not None and len(depths) == len(gt_arr):
-        per_bin = {}
-        bin_names = ["0-2m", "2-4m", "4-6m", "6+m"]
-        for i, bin_name in enumerate(bin_names):
+    gt_arr = truth.ravel()
+    lo, hi = matching(pred_lo, "pred_lo"), matching(pred_hi, "pred_hi")
+    selected = np.ones(gt_arr.size, bool) if valid_mask is None else matching(valid_mask, "valid_mask", bool)
+    truth_ok = np.isfinite(gt_arr) & (gt_arr > 0)
+    interval_ok = ~np.isnan(lo) & ~np.isnan(hi) & (lo <= hi) & (lo != np.inf) & (hi != -np.inf)
+    valid = selected & truth_ok & interval_ok
+    result = _summary(gt_arr[valid], lo[valid], hi[valid], nominal_coverage)
+    result.update(input_count=int(gt_arr.size), excluded_count=int((~selected).sum()),
+                  invalid_count=int((selected & ~valid).sum()),
+                  invalid_truth_count=int((selected & ~truth_ok).sum()),
+                  invalid_interval_count=int((selected & ~interval_ok).sum()))
+    result["per_bin"] = {}
+    if depths is not None:
+        ranges = matching(depths, "depths")
+        for i, name in enumerate(_BIN_NAMES):
+            mask = valid & np.isfinite(ranges) & (ranges >= RANGE_BIN_EDGES[i])
             if i < 3:
-                bin_mask = (depths >= RANGE_BIN_EDGES[i]) & (depths < RANGE_BIN_EDGES[i + 1])
-            else:
-                bin_mask = depths >= RANGE_BIN_EDGES[3]
-
-            gt_bin = gt_arr[bin_mask]
-            lo_bin = lo[bin_mask]
-            hi_bin = hi[bin_mask]
-
-            if len(gt_bin) > 0:
-                inside_bin = (gt_bin >= lo_bin) & (gt_bin <= hi_bin)
-                cov_bin = float(np.mean(inside_bin))
-                width_bin = hi_bin - lo_bin
-                m_width_bin = float(np.mean(width_bin))
-                m_rel_width_bin = float(np.mean(width_bin / gt_bin))
-                gap_bin = cov_bin - nominal_coverage
-
-                alpha_bin = alpha
-                penalty_lo_bin = (2.0 / alpha_bin) * np.maximum(lo_bin - gt_bin, 0.0)
-                penalty_hi_bin = (2.0 / alpha_bin) * np.maximum(gt_bin - hi_bin, 0.0)
-                is_bin = float(np.mean(width_bin + penalty_lo_bin + penalty_hi_bin))
-
-                per_bin[bin_name] = {
-                    "coverage": cov_bin,
-                    "mean_width": m_width_bin,
-                    "mean_rel_width": m_rel_width_bin,
-                    "coverage_gap": gap_bin,
-                    "interval_score": is_bin,
-                    "count": int(len(gt_bin)),
-                }
-            else:
-                per_bin[bin_name] = {
-                    "coverage": float("nan"),
-                    "mean_width": float("nan"),
-                    "mean_rel_width": float("nan"),
-                    "coverage_gap": float("nan"),
-                    "interval_score": float("nan"),
-                    "count": 0,
-                }
-        result["per_bin"] = per_bin
-
-    # Per tag metrics (placeholder for frame-level aggregation)
-    if tags is not None:
-        result["per_tag"] = {}
-
+                mask &= ranges < RANGE_BIN_EDGES[i + 1]
+            result["per_bin"][name] = _summary(gt_arr[mask], lo[mask], hi[mask], nominal_coverage)
+    result["per_tag"] = {}
+    for key, values in (tags or {}).items():
+        raw = np.asarray(values)
+        tag_values = np.full(gt_arr.size, raw.item(), dtype=object) if raw.ndim == 0 else matching(values, f"tag {key}", object)
+        result["per_tag"][key] = {}
+        for value in sorted(set(str(v) for v in tag_values[valid])):
+            mask = valid & (tag_values.astype(str) == value)
+            result["per_tag"][key][value] = _summary(gt_arr[mask], lo[mask], hi[mask], nominal_coverage)
     return result
 
 
 def _empty_interval_metrics() -> dict[str, Any]:
-    empty = {
-        "coverage": float("nan"),
-        "mean_width": float("nan"),
-        "mean_rel_width": float("nan"),
-        "coverage_gap": float("nan"),
-        "interval_score": float("nan"),
-    }
-    per_bin = {}
-    for bin_name in ["0-2m", "2-4m", "4-6m", "6+m"]:
-        per_bin[bin_name] = {**empty, "count": 0}
-    return {**empty, "per_bin": per_bin, "per_tag": {}}
+    empty = _summary(np.array([]), np.array([]), np.array([]), 0.95)
+    return {**empty, "input_count": 0, "excluded_count": 0, "invalid_count": 0,
+            "invalid_truth_count": 0, "invalid_interval_count": 0,
+            "per_bin": {name: dict(empty) for name in _BIN_NAMES}, "per_tag": {}}
 
 
-def aggregate_interval_metrics(
-    frame_metrics: list[dict[str, Any]],
-) -> dict[str, Any]:
-    """Aggregate per-frame interval metrics across a dataset."""
+def _aggregate_summaries(items):
+    result = {}
+    for key in _KEYS:
+        pairs = [(m[key], m.get("count", 1)) for m in items if not np.isnan(m[key]) and m.get("count", 1) > 0]
+        total = sum(n for _, n in pairs)
+        result[key] = float(sum(v * n for v, n in pairs) / total) if total else float("nan")
+    for key in ("count", "finite_width_count", "one_sided_count", "input_count", "excluded_count",
+                "invalid_count", "invalid_truth_count", "invalid_interval_count"):
+        result[key] = sum(m.get(key, 0) for m in items)
+    return result
+
+
+def aggregate_interval_metrics(frame_metrics: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate observations by sample count, retaining infinite width/score values."""
     if not frame_metrics:
         return _empty_interval_metrics()
-
-    keys = ["coverage", "mean_width", "mean_rel_width", "coverage_gap", "interval_score"]
-    agg = {}
-    for k in keys:
-        vals = [m[k] for m in frame_metrics if not np.isnan(m[k])]
-        agg[k] = float(np.mean(vals)) if vals else float("nan")
-
-    bin_names = ["0-2m", "2-4m", "4-6m", "6+m"]
-    per_bin = {}
-    for bin_name in bin_names:
-        bin_vals = {k: [] for k in keys}
-        counts = []
-        for m in frame_metrics:
-            if bin_name in m.get("per_bin", {}):
-                bin_m = m["per_bin"][bin_name]
-                if "count" in bin_m and bin_m["count"] > 0:
-                    counts.append(bin_m["count"])
-                    for k in keys:
-                        if not np.isnan(bin_m[k]):
-                            bin_vals[k].append(bin_m[k])
-        per_bin[bin_name] = {}
-        for k in keys:
-            per_bin[bin_name][k] = float(np.mean(bin_vals[k])) if bin_vals[k] else float("nan")
-        per_bin[bin_name]["count"] = int(np.sum(counts)) if counts else 0
-
-    agg["per_bin"] = per_bin
-    agg["per_tag"] = {}
-
-    return agg
+    result = _aggregate_summaries(frame_metrics)
+    result["per_bin"] = {name: _aggregate_summaries([m["per_bin"][name] for m in frame_metrics
+                                                  if name in m.get("per_bin", {})]) for name in _BIN_NAMES}
+    result["per_tag"] = {}
+    tag_keys = set().union(*(m.get("per_tag", {}).keys() for m in frame_metrics))
+    for key in tag_keys:
+        values = set().union(*(m.get("per_tag", {}).get(key, {}).keys() for m in frame_metrics))
+        result["per_tag"][key] = {value: _aggregate_summaries([m["per_tag"][key][value] for m in frame_metrics
+                                                            if value in m.get("per_tag", {}).get(key, {})]) for value in values}
+    return result

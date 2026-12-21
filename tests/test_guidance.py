@@ -44,11 +44,14 @@ def test_m10_guidance_decisions_and_reasons_on_hand_crafted_cases():
     assert g_unclear.decision == "STOP_UNCLEAR"
     assert any("certified floor fraction" in r for r in g_unclear.reasons)
 
+    # Planner-only cases supply an explicit previously evaluated certificate.
+    abstain_pass = AbstainDecision(False, ["fixture certificate"],
+        AbstainFeatures(1.0, None, 1.0, "OK", "OK", 0.0))
     # 2. STOP_BLOCKED: No path possible
     grid_blocked = np.full((cfg.n_rows, cfg.n_cols), CELL_OCCUPIED, dtype=np.uint8)
     cm_blocked = build_costmap(grid_blocked, cfg=cfg)
     path_blocked = PathResult("NO_PATH", [], [], math.inf, 0.0, [], 0.0)
-    g_blocked = compute_guidance(cm_blocked, path_result=path_blocked)
+    g_blocked = compute_guidance(cm_blocked, path_result=path_blocked, abstain_decision=abstain_pass)
     assert g_blocked.decision == "STOP_BLOCKED"
     assert any("NO_PATH" in r for r in g_blocked.reasons)
 
@@ -62,7 +65,7 @@ def test_m10_guidance_decisions_and_reasons_on_hand_crafted_cases():
         clearances=[0.12, 0.15],
         min_clearance_m=0.12,
     )
-    g_caution = compute_guidance(costmap, path_result=path_caution, caution_clearance_m=0.20)
+    g_caution = compute_guidance(costmap, path_result=path_caution, abstain_decision=abstain_pass, caution_clearance_m=0.20)
     assert g_caution.decision == "CAUTION"
     assert any("below caution threshold" in r for r in g_caution.reasons)
 
@@ -76,7 +79,7 @@ def test_m10_guidance_decisions_and_reasons_on_hand_crafted_cases():
         clearances=[0.45, 0.50],
         min_clearance_m=0.45,
     )
-    g_guide = compute_guidance(costmap, path_result=path_guide, caution_clearance_m=0.20)
+    g_guide = compute_guidance(costmap, path_result=path_guide, abstain_decision=abstain_pass, caution_clearance_m=0.20)
     assert g_guide.decision == "GUIDE"
     assert any("guidance active" in r for r in g_guide.reasons)
 

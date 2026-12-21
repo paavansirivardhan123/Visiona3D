@@ -110,6 +110,8 @@ class DepthAnythingBackend:
             raise ValueError(f"Depth backend expects RGB (H, W, 3), got {image.shape}")
         if image.dtype != np.uint8:
             raise ValueError(f"Depth backend expects uint8 RGB, got {image.dtype}")
+        if not image.flags.writeable:
+            image = image.copy()
         self._load()
 
         torch = self._torch
@@ -121,7 +123,9 @@ class DepthAnythingBackend:
             images=image, return_tensors="pt", **processor_kwargs
         )
         inputs = {k: v.to(self.device) for k, v in inputs.items()}
-        with torch.no_grad():
+        # This wrapper exports NumPy depth only; no inference tensor escapes
+        # into training or another autograd computation.
+        with torch.inference_mode():
             predicted = self._model(**inputs).predicted_depth
             predicted = torch.nn.functional.interpolate(
                 predicted.unsqueeze(1), size=(h, w), mode="bilinear", align_corners=False

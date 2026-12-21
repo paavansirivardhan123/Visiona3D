@@ -322,16 +322,22 @@ class GoalTracker:
     def select(self, observations: Sequence[ObjectAnchor]) -> ObjectAnchor | None:
         return select_goal_candidate(observations, self.spec.candidates)
 
-    def update(self, observation: ObjectAnchor | None) -> str | None:
+    def update(
+        self, observation: ObjectAnchor | None, *, reachable: bool = False,
+        geometry_valid: bool = False,
+    ) -> str | None:
         """Feed one frame's nearest goal candidate; return arrival text once."""
         if self._arrived:
             return None
-        if observation is None or not _usable(observation):
+        if not reachable or not geometry_valid or observation is None or not _usable(observation):
             self._streak_track = None
             self._streak = 0
             return None
 
-        if float(observation.distance_m) > self.arrival_distance_m:
+        ground_distance = math.hypot(float(observation.position_g[0]), float(observation.position_g[1]))
+        if (ground_distance > self.arrival_distance_m
+                or observation.position_g[1] <= 0.0
+                or abs(observation.bearing_deg) > self.cone_deg):
             self._streak_track = None
             self._streak = 0
             return None

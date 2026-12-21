@@ -537,6 +537,9 @@ class SessionTrace:
         self.steps += 1
         self.misses = 0
         self.points.append((float(self.x), float(self.y)))
+        if len(self.points) > 10000:
+            # Preserve START and NOW; progressively coarsen display history.
+            self.points = [self.points[0], *self.points[2:-1:2], self.points[-1]]
         return step
 
 

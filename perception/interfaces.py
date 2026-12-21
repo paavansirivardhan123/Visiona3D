@@ -224,6 +224,7 @@ class FrameOutputs:
     vetoed: np.ndarray | None = None
     pessimistic_pointmap_g: np.ndarray | None = None
     conformal_upper_pointmap_g: np.ndarray | None = None
+    detector_veto: np.ndarray | None = None
 
     def validate(self) -> list[str]:
         """Return contract violations for the frame container."""

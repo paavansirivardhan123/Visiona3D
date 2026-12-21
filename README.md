@@ -1,5 +1,31 @@
 # Visiona3D
 
+**December 2026 hardening:** interactive startup is an explicit unvalidated
+DEMO. For direct webcam/video experiments, add `--demo`; calibrated operation
+requires measured intrinsics and a matching `--calibration-bundle`. Guidance
+expires after one second by default, and the planner stops if the user's actual
+start is unknown. It no longer jumps across unseen near-field space. See
+[prototype operation and validation](docs/prototype_validation.md) for current
+commands, calibration, audio prerequisites, fixes and remaining limitations.
+
+**Next-phase prototype:** explicit device/thread controls, bounded parallel inference,
+experimental unified perception, observation-only ground memory, movement
+confirmation and repeatable scenario checks are available. See
+[runtime experiments](docs/runtime_experiments.md) for commands and limits.
+
+**Current separate-model work:** the runtime retains separate models. The
+existing stack has deadline-aware processing, an opt-in conservative ground
+memory planning veto (`--ground-memory-planning`), bounded session state and
+restart/storage failure tests. See [separate-stack validation](docs/separate_stack_validation.md)
+for measured results; realtime performance remains limited on this machine.
+
+**Joint-model research preparation:** a separate
+[Colab/Kaggle notebook](notebooks/visiona_joint_training.ipynb) prepares staged
+multitask training, dataset/content audits and locked evaluation. BDD100K adds
+7,994 usable road-scene pairs (six malformed pairs excluded). See the [GPU training guide](docs/joint_training.md)
+for dataset terms, transfer instructions and execution order. Full new training
+and runtime replacement have not been performed.
+
 **Spoken navigation from one ordinary RGB camera.**
 
 Visiona3D looks at the camera image, finds the floor, walls and objects, maps
@@ -249,7 +275,7 @@ starts and guidance is spoken. A helper only needs to launch the command once.
 To skip the questions entirely, use this one-line start:
 
 ```powershell
-python starter.py --source 0 --hfov 75
+python starter.py --demo --source 0 --hfov 75
 ```
 
 ---
@@ -323,7 +349,7 @@ parsing. Only voice uses the network; navigation never does.
 ```powershell
 # Optional, current PowerShell window only. Get a key from Google AI Studio.
 $env:GEMINI_API_KEY = "your-key"
-python starter.py --source 0 --hfov 70
+python starter.py --demo --source 0 --hfov 70
 ```
 
 You can also put `GEMINI_API_KEY=...` in your local `.env`; the app already
@@ -333,7 +359,7 @@ If you have no microphone, set the same goal at startup. `--goal` always uses
 the local parser, so it works with no key:
 
 ```powershell
-python starter.py --source 0 --hfov 70 --goal "I want to sit"
+python starter.py --demo --source 0 --hfov 70 --goal "I want to sit"
 ```
 
 ---
@@ -482,10 +508,10 @@ Type `?` at question 7 to print these same instructions.
 
 | Symptom | What to do |
 | --- | --- |
-| `cannot open camera` or no window | Close other apps using the camera; try `python starter.py --source 1` |
+| `cannot open camera` or no window | Close other apps using the camera; try `python starter.py --demo --source 1` |
 | Models are missing | Run `python scripts\fetch_models.py --yes` once |
 | First start looks frozen for up to a minute | Models are loading; wait for the first frame |
-| Video starts at the wrong place | `python starter.py --source your.mp4 --start-frame 100` |
+| Video starts at the wrong place | `python starter.py --demo --source your.mp4 --start-frame 100` |
 | A video run ends immediately | Add `--loop` to repeat it, or check the path |
 | Calibration file rejected | Recapture at the run resolution; the runner does not rescale |
 | Distances look too short or too long | The camera is uncalibrated (`--hfov` demo mode), or `--mount-height` / `--pitch` need measuring |
@@ -592,8 +618,8 @@ Every option is available directly on the same entry point. `python starter.py
 Two useful examples:
 
 ```powershell
-python starter.py --source 0 --intrinsics reports\camera_intrinsics.json --goal "I want to sit"
-python starter.py --source sample-vid\FRONT\VID2.mp4 --hfov 70 --profile fast --max-frames 4 --headless --out-video reports\live\demo.mp4 --no-speech --summary-json reports\live\summary.json
+python starter.py --demo --source 0 --intrinsics reports\camera_intrinsics.json --goal "I want to sit"
+python starter.py --demo --source sample-vid\FRONT\VID2.mp4 --hfov 70 --profile fast --max-frames 4 --headless --out-video reports\live\demo.mp4 --no-speech --summary-json reports\live\summary.json
 ```
 
 `--out-video` requires `--headless`. `--intrinsics` and `--hfov` are mutually
@@ -606,7 +632,7 @@ map, A* path and decisions) to an MP4, stores the 3D object grid in SQLite, and
 speaks guidance while it runs:
 
 ```powershell
-python starter.py --source sample-vid\FRONT\VID2.mp4 --hfov 70 --profile fast --start-frame 100 --max-frames 40 --goal-class person --out-video reports\full_demo\features.mp4 --headless --no-realtime --summary-json reports\full_demo\summary.json
+python starter.py --demo --source sample-vid\FRONT\VID2.mp4 --hfov 70 --profile fast --start-frame 100 --max-frames 40 --goal-class person --out-video reports\full_demo\features.mp4 --headless --no-realtime --summary-json reports\full_demo\summary.json
 ```
 
 For your own video, replace the `--source` path (keep the quotes if it has

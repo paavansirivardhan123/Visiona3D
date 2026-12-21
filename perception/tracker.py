@@ -108,6 +108,7 @@ class Track:
         self._ingest(det)
 
     def _ingest(self, det: Detection):
+        self.box = tuple(det.box)
         smoothed = self.kf.update(det.distance_m) if det.distance_m is not None else self.kf.update(None)
         cx, cy = _centre(det.box)
         self.history.append((smoothed, (cx, cy), time.time()))
@@ -124,12 +125,12 @@ class ObjectTracker:
         if backend not in ("bytetrack", "deepsort"):
             raise ValueError(f"Unknown tracker backend: '{backend}'")
         self._tracks: Dict[int, Track] = {}
-        Track._id_counter = 0
 
     def update(self, detections: List[Detection], frame: np.ndarray) -> List[Detection]:
         """Associate detections with tracks; attach track_id to each Detection."""
         for t in self._tracks.values():
             t.predict()
+        self._evict()
 
         if not detections:
             self._evict()
@@ -162,13 +163,8 @@ class ObjectTracker:
         iou_mat = np.zeros((n, m), dtype=np.float32)
         for i, det in enumerate(detections):
             for j, trk in enumerate(tracks):
-                if trk.history:
-                    cx_t, cy_t = trk.history[-1][1]
-                    bw = det.box[2] - det.box[0]
-                    bh = det.box[3] - det.box[1]
-                    trk_box = (int(cx_t - bw/2), int(cy_t - bh/2),
-                               int(cx_t + bw/2), int(cy_t + bh/2))
-                    iou_mat[i, j] = _iou(det.box, trk_box)
+                if str(det.label).strip().casefold() == str(trk.label).strip().casefold():
+                    iou_mat[i, j] = _iou(det.box, trk.box)
 
         matched, unmatched_d, unmatched_t = [], list(range(n)), list(range(m))
         while iou_mat.size:

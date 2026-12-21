@@ -148,6 +148,8 @@ class LiveDatabase:
     def __init__(self, path: str | Path | None = DEFAULT_DB_PATH, enabled: bool = True) -> None:
         self.path = None if path is None else Path(path)
         self.enabled = bool(enabled and self.path is not None)
+        self.max_bytes = 512 * 1024 * 1024
+        self.disabled_reason: str | None = None
         self._conn: sqlite3.Connection | None = None
         if not self.enabled:
             return
@@ -172,6 +174,17 @@ class LiveDatabase:
             )
         self._conn.commit()
 
+    def _ensure_budget(self) -> None:
+        """Stop optional recording at a soft storage budget, retaining history."""
+        if self.path is None:
+            return
+        paths = [self.path, Path(str(self.path) + "-wal"), Path(str(self.path) + "-shm")]
+        size = sum(p.stat().st_size for p in paths if p.exists())
+        if size >= self.max_bytes:
+            self.disabled_reason = "session storage budget reached; recording disabled"
+            self.enabled = False
+            raise OSError(self.disabled_reason)
+
     def start_session(
         self,
         *,
@@ -189,6 +202,7 @@ class LiveDatabase:
     ) -> str | None:
         if not self.enabled or self._conn is None:
             return None
+        self._ensure_budget()
         session_id = uuid.uuid4().hex
         started = datetime.now(timezone.utc).isoformat(timespec="seconds")
         self._conn.execute(
@@ -235,6 +249,7 @@ class LiveDatabase:
     ) -> int | None:
         if not self.enabled or self._conn is None or session_id is None:
             return None
+        self._ensure_budget()
         cursor = self._conn.execute(
             "INSERT INTO frames (session_id, frame_index, capture_ts, "
             "processed_ts, process_ms, decision, heading_deg, "
@@ -277,6 +292,7 @@ class LiveDatabase:
             or not observations
         ):
             return
+        self._ensure_budget()
         rows = [obs.to_row() for obs in observations]
         self._conn.executemany(
             "INSERT INTO objects (session_id, frame_id, frame_index, track_id, "
@@ -339,6 +355,7 @@ class LiveDatabase:
             or frame_id is None
         ):
             return
+        self._ensure_budget()
         arr = np.asarray(grid, dtype=np.uint8)
         if arr.ndim != 2:
             raise ValueError(f"BEV grid must be 2D, got {arr.shape}")
@@ -372,6 +389,7 @@ class LiveDatabase:
     ) -> None:
         if not self.enabled or self._conn is None or session_id is None:
             return
+        self._ensure_budget()
         self._conn.execute(
             "INSERT INTO events (session_id, frame_index, ts, kind, text) "
             "VALUES (?, ?, ?, ?, ?)",

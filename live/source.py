@@ -65,22 +65,29 @@ class VideoSource:
                 f"could not open video source {self.source!r}. For a camera, "
                 "check that it is connected and not used by another program."
             )
-        if is_camera:
-            if self.requested_width:
-                cap.set(cv2.CAP_PROP_FRAME_WIDTH, float(self.requested_width))
-            if self.requested_height:
-                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, float(self.requested_height))
-        width = int(round(cap.get(cv2.CAP_PROP_FRAME_WIDTH)))
-        height = int(round(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)))
-        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
-        if not np.isfinite(fps) or fps <= 0.0:
-            fps = DEFAULT_CAMERA_FPS
-        frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-        if width <= 0 or height <= 0:
-            cap.release()
-            raise RuntimeError(
-                f"source {self.source!r} reported an invalid size {width}x{height}"
-            )
+        try:
+            if is_camera:
+                if self.requested_width:
+                    cap.set(cv2.CAP_PROP_FRAME_WIDTH, float(self.requested_width))
+                if self.requested_height:
+                    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, float(self.requested_height))
+            width_value = float(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+            height_value = float(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            if (not np.isfinite([width_value, height_value]).all()
+                    or min(width_value, height_value) < 1):
+                raise RuntimeError(f"source {self.source!r} reported invalid dimensions")
+            width, height = int(round(width_value)), int(round(height_value))
+            fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+            if not np.isfinite(fps) or fps <= 0.0:
+                fps = DEFAULT_CAMERA_FPS
+            count_value = float(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            frame_count = int(count_value) if np.isfinite(count_value) and count_value > 0 else 0
+        except Exception:
+            try:
+                cap.release()
+            except Exception:
+                pass
+            raise
         self.cap = cap
         self.info = SourceInfo(
             label=label,
@@ -98,17 +105,23 @@ class VideoSource:
         ok, frame = self.cap.read()
         if not ok or frame is None:
             return None
+        if frame.dtype != np.uint8 or frame.ndim != 3 or frame.shape[2] != 3:
+            raise RuntimeError("source did not return a uint8 BGR image")
+        if self.info is not None and frame.shape[:2] != (self.info.height, self.info.width):
+            raise RuntimeError("source frame size changed; restart with matching camera intrinsics")
         return frame
 
     def rewind(self) -> None:
         if self.cap is None or self.info is None or self.info.is_camera:
             return
-        self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0.0)
+        if not self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0.0):
+            raise RuntimeError("source could not rewind")
 
     def release(self) -> None:
         if self.cap is not None:
-            self.cap.release()
+            cap = self.cap
             self.cap = None
+            cap.release()
 
     def __enter__(self) -> "VideoSource":
         self.open()

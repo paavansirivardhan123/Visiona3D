@@ -3,11 +3,11 @@
 Usually launched through ``starter.py``; this module holds the full CLI.
 
 Examples:
-    python starter.py --source 0 --intrinsics reports/camera_intrinsics.json
-    python starter.py --source sample-vid/FRONT/VID2.mp4 --hfov 70 \
+    python starter.py --demo --source 0 --hfov 75
+    python starter.py --demo --source sample-vid/FRONT/VID2.mp4 --hfov 70 \
         --max-frames 10 --headless --out-video reports/live/demo.mp4 --no-speech
-    python starter.py --source 0 --intrinsics camera.json --goal "I want to sit"
-    python starter.py --source 0 --intrinsics camera.json --goal-class chair
+    python starter.py --source 0 --intrinsics camera.json --calibration-bundle runtime.json --goal "I want to sit"
+    python starter.py --demo --source 0 --hfov 75 --goal-class chair
 
 With a window open, hold S to speak a goal and release to set it. If
 ``GEMINI_API_KEY`` is set, voice goals are understood by Gemini Flash and the
@@ -15,8 +15,9 @@ local deterministic parser is the fallback; ``--no-voice-agent`` forces local.
 ``--goal`` also works headless, so goals can be tested on a video without a
 microphone. The local parser handles "I want to sit" without any API key.
 
-Calibrated intrinsics are required for a real camera. ``--hfov`` is an
-explicit, labelled demo fallback and makes every distance an estimate.
+Validated-mode startup requires measured intrinsics and a matching runtime
+calibration bundle. ``--hfov`` is an explicit, labelled demo fallback and makes
+every distance an estimate. Matching a bundle does not establish field safety.
 """
 
 from __future__ import annotations
@@ -50,11 +51,24 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--pitch", type=float, default=15.0, help="camera downward pitch in degrees (TO TUNE)")
     parser.add_argument("--proc-width", type=int, default=640, help="processing width cap")
     parser.add_argument("--profile", choices=PROFILES, default="fast", help="model input-size profile")
+    parser.add_argument("--device", default="cpu", help="cpu, auto, cuda[:index], or mps; defaults to cpu")
+    parser.add_argument("--cpu-threads", type=int, default=None, help="explicit Torch CPU thread budget")
+    parser.add_argument("--parallel-inference", action="store_true", help="run three model branches concurrently on the same frame; benchmark first")
+    parser.add_argument("--warmup-frames", type=int, default=0, help="model warmup before capture, excluded from navigation (0–20)")
+    parser.add_argument("--unified-checkpoint", default=None, help="DEMO ONLY: experimental multi-task resume checkpoint")
+    parser.add_argument("--unified-base-weights", default=None, help="local base architecture weights for the unified checkpoint")
+    parser.add_argument("--ground-memory", action="store_true", help="display experimental ground history; does not authorize movement")
+    parser.add_argument("--ground-memory-planning", action="store_true", help="enable ground history and conservatively block cells with unconfirmed remembered ground; never creates free space")
+    parser.add_argument("--record-frames", action="store_true", help="include bounded per-frame decision records in the summary for labeled scenario evaluation")
+    parser.add_argument("--movement-confirmations", type=int, default=2, help="fresh consistent GUIDE frames before movement (1–5); STOP and CAUTION remain immediate")
     parser.add_argument("--weights-dir", default="weights", help="local model weights folder")
     parser.add_argument("--depth-variant", choices=("indoor", "outdoor"), default="indoor")
     parser.add_argument("--floor-threshold", type=float, default=0.90, help="floor certification threshold (TO TUNE)")
     parser.add_argument("--fusion-config", default=None, help="optional tuned MobileSAM fusion JSON")
     parser.add_argument("--conformal-depth", default=None, help="optional fitted depth interval JSON")
+    parser.add_argument("--calibration-bundle", default=None, help="runtime-bound floor/depth calibration from calibrate_runtime.py")
+    parser.add_argument("--demo", action="store_true", help="explicit unvalidated prototype mode; distances and guidance are experimental")
+    parser.add_argument("--max-frame-age", type=float, default=1.0, help="capture-to-guidance expiry in seconds [0.05, 5], TO TUNE")
     goal_group = parser.add_mutually_exclusive_group()
     goal_group.add_argument(
         "--goal",
@@ -134,6 +148,9 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+    if not args.demo and (not args.intrinsics or not args.calibration_bundle):
+        print("ERROR: measured --intrinsics and --calibration-bundle are required; use --demo to inspect an unvalidated prototype.", file=sys.stderr)
+        return 2
     if args.out_video and not args.headless:
         print(
             "ERROR: --out-video requires --headless (the HUD writing loop is "
@@ -150,11 +167,24 @@ def main(argv: list[str] | None = None) -> int:
         pitch_deg=args.pitch,
         proc_width=args.proc_width,
         profile=args.profile,
+        device=args.device,
+        cpu_threads=args.cpu_threads,
+        parallel_inference=args.parallel_inference,
+        warmup_frames=args.warmup_frames,
+        unified_checkpoint=args.unified_checkpoint,
+        unified_base_weights=args.unified_base_weights,
+        ground_memory=args.ground_memory or args.ground_memory_planning,
+        ground_memory_planning=args.ground_memory_planning,
+        record_frames=args.record_frames,
+        movement_confirmations=args.movement_confirmations,
         weights_dir=args.weights_dir,
         depth_variant=args.depth_variant,
         floor_threshold=args.floor_threshold,
         fusion_config_json=args.fusion_config,
         conformal_depth_json=args.conformal_depth,
+        calibration_bundle_json=args.calibration_bundle,
+        demo=args.demo,
+        max_frame_age_s=args.max_frame_age,
         goal_text=args.goal,
         goal_class=args.goal_class,
         goal_model=args.goal_model,
@@ -169,6 +199,7 @@ def main(argv: list[str] | None = None) -> int:
         headless=args.headless,
         out_video=args.out_video,
         map_png=args.map_png,
+        summary_json=args.summary_json,
         video_fps=args.video_fps,
         max_frames=args.max_frames,
         start_frame=args.start_frame,
@@ -197,8 +228,12 @@ def main(argv: list[str] | None = None) -> int:
     print(json.dumps(summary, indent=2))
     if args.summary_json:
         path = Path(args.summary_json)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8")
+        except (OSError, ValueError) as exc:
+            print(f"ERROR: could not save summary: {exc}", file=sys.stderr)
+            return 1
         print(f"Saved summary to {path}")
 
     if summary.get("session_id"):
@@ -209,7 +244,7 @@ def main(argv: list[str] | None = None) -> int:
             "anchor_x, anchor_y, anchor_z FROM object_registry "
             f"WHERE session_id='{summary['session_id']}' ORDER BY distance_m;\""
         )
-    return 0
+    return 1 if summary.get("errors") else 0
 
 
 if __name__ == "__main__":

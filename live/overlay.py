@@ -281,6 +281,18 @@ def _fit_text(text: str, max_width: int, scale: float = 0.42) -> str:
     return text + suffix
 
 
+def draw_ground_history(frame_bgr: np.ndarray, history: Any) -> np.ndarray:
+    """Mark sparse occluded observations without relabeling current free space."""
+    out = frame_bgr.copy()
+    if history is None:
+        return out
+    mask = np.asarray(history.previously_observed_occluded, dtype=bool)
+    if mask.shape != out.shape[:2]:
+        raise ValueError("ground history must match the displayed frame")
+    out[mask] = (out[mask].astype(np.float32) * 0.35 + np.array([210, 80, 210]) * 0.65).astype(np.uint8)
+    return out
+
+
 def compose_hud(
     frame_bgr: np.ndarray,
     *,
@@ -296,6 +308,7 @@ def compose_hud(
     db_line: str = "",
     uncalibrated: bool = False,
     profile: str = "",
+    history_line: str = "",
 ) -> np.ndarray:
     """Compose camera view + BEV panel + status strips into one BGR image."""
     frame = frame_bgr.copy()
@@ -330,8 +343,14 @@ def compose_hud(
             cv2.LINE_AA,
         )
 
+    if history_line:
+        history_y = top_h + (22 if goal_line else 0)
+        _bar(canvas, history_y, 22, (35, 35, 35), alpha=0.80)
+        cv2.putText(canvas, _fit_text(history_line, max(120, w + panel_w - 16)),
+                    (8, history_y + 15), FONT, 0.40, (220, 170, 220), 1, cv2.LINE_AA)
+
     reason = decision_reason(guidance)
-    bottom_h = 52
+    bottom_h = 70
     decision = str(getattr(guidance, "decision", "NO_PERCEPTION"))
     color = decision_color(decision)
     if reason:
@@ -427,6 +446,7 @@ __all__ = [
     "decision_color",
     "decision_reason",
     "draw_objects",
+    "draw_ground_history",
     "loading_frame",
     "render_bev_panel",
 ]

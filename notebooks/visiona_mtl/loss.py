@@ -59,17 +59,58 @@ def downsample_target(target: torch.Tensor, size: tuple[int, int]) -> torch.Tens
     return F.interpolate(target.unsqueeze(1).float(), size=size, mode="nearest").squeeze(1).to(target.dtype)
 
 
+def _deterministic_bilinear_resize(logits: torch.Tensor, size: tuple[int, int]) -> torch.Tensor:
+    """Bilinear resize with deterministic CUDA backward and align_corners=False.
+
+    CUDA's native bilinear interpolation backward has no deterministic kernel.
+    Separable interpolation via index_select uses PyTorch's deterministic gather
+    backward instead. Half inputs accumulate in float32, then retain their dtype.
+    This implements the same border replication and pixel centers as interpolate;
+    it does not add antialiasing or change the declared training interpolation.
+    """
+    if logits.ndim != 4 or len(size) != 2 or any(type(value) is not int or value <= 0 for value in size):
+        raise ValueError("bilinear resize requires NCHW logits and two positive integer dimensions")
+    if not logits.is_floating_point() or min(logits.shape[-2:]) <= 0:
+        raise ValueError("bilinear resize requires nonempty floating-point spatial dimensions")
+    if tuple(logits.shape[-2:]) == tuple(size):
+        return logits
+    original_dtype = logits.dtype
+    values = logits.float() if original_dtype in (torch.float16, torch.bfloat16) else logits
+    # Interpolate width first, then height, matching the usual bilinear formula.
+    for axis, target_size in ((3, size[1]), (2, size[0])):
+        source_size = values.shape[axis]
+        if source_size == target_size:
+            continue
+        coordinate = ((torch.arange(target_size, device=values.device, dtype=values.dtype) + 0.5)
+                      * (source_size / target_size) - 0.5).clamp_min(0)
+        lower = coordinate.floor().long()
+        upper = (lower + 1).clamp_max(source_size - 1)
+        shape = [1] * values.ndim
+        shape[axis] = target_size
+        fraction = (coordinate - lower).reshape(shape)
+        values = ((1 - fraction) * values.index_select(axis, lower)
+                  + fraction * values.index_select(axis, upper))
+    return values.to(original_dtype)
+
+
+def resize_semantic_logits(logits: torch.Tensor, size: tuple[int, int]) -> torch.Tensor:
+    """Retain bilinear semantics while respecting strict deterministic GPU runs."""
+    if logits.is_cuda and logits.requires_grad and torch.are_deterministic_algorithms_enabled():
+        return _deterministic_bilinear_resize(logits, size)
+    return F.interpolate(logits, size=size, mode="bilinear", align_corners=False)
+
+
 def semantic_loss(sem_out, target: torch.Tensor, supervised: torch.Tensor, aux_weight: float = 0.4, **kw):
     """sem_out: logits (B,C,h,w) or (main, aux) in training. Supervision is applied at 1/4 input resolution."""
     aux = None
     if isinstance(sem_out, tuple):
         sem_out, aux = sem_out
     size = (target.shape[1] // 4, target.shape[2] // 4)
-    main = F.interpolate(sem_out, size=size, mode="bilinear", align_corners=False)
+    main = resize_semantic_logits(sem_out, size)
     tgt = downsample_target(target, size)
     loss, per_class = masked_bce_dice(main, tgt, supervised, **kw)
     if aux is not None:
-        aux_up = F.interpolate(aux, size=size, mode="bilinear", align_corners=False)
+        aux_up = resize_semantic_logits(aux, size)
         a_loss, _ = masked_bce_dice(aux_up, tgt, supervised, **kw)
         loss = loss + aux_weight * a_loss
     return loss, per_class

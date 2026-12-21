@@ -164,64 +164,10 @@ def render_bev_image(
     return upscaled
 
 
-def load_intrinsics_json(path: str | Path) -> Intrinsics:
-    """Load calibrated intrinsics from ``calibrate_camera.py`` JSON."""
-    payload = json.loads(Path(path).read_text(encoding="utf-8"))
-    if not isinstance(payload, dict):
-        raise ValueError("intrinsics JSON must contain an object")
-    required = ("fx", "fy", "cx", "cy")
-    missing = [key for key in required if key not in payload]
-    if missing:
-        raise ValueError(f"missing keys: {missing}")
-    if "image_size" in payload:
-        size = payload["image_size"]
-        if not isinstance(size, (list, tuple)) or len(size) != 2:
-            raise ValueError("image_size must be [width, height]")
-        width, height = int(size[0]), int(size[1])
-    elif "width" in payload and "height" in payload:
-        width, height = int(payload["width"]), int(payload["height"])
-    else:
-        raise ValueError("missing image_size [width, height]")
-    values = {key: float(payload[key]) for key in required}
-    if not all(math.isfinite(value) for value in values.values()):
-        raise ValueError("intrinsics values must be finite")
-    if values["fx"] <= 0.0 or values["fy"] <= 0.0:
-        raise ValueError("fx and fy must be positive")
-    if width <= 0 or height <= 0:
-        raise ValueError("image size must be positive")
-    if payload.get("provenance") == "synthetic" or payload.get("synthetic") is True:
-        warnings.warn(
-            "Intrinsics JSON is SYNTHETIC, not a measurement of a physical camera; "
-            "metric distances on real frames are not trustworthy.",
-            UserWarning,
-            stacklevel=2,
-        )
-    return Intrinsics(
-        fx=values["fx"],
-        fy=values["fy"],
-        cx=values["cx"],
-        cy=values["cy"],
-        width=width,
-        height=height,
-    )
+from live.artifacts import load_intrinsics_json
 
 
-def _certified_mask_for_free_space(
-    labels: np.ndarray, certified_final: np.ndarray | None
-) -> tuple[np.ndarray, bool]:
-    """Return the only mask allowed to certify FREE votes, plus availability.
-
-    Labels are never promoted to certification: fused labels may contain
-    SAM-refined floor pixels whose probabilities were not certified. Missing or
-    shape-mismatched certification fails closed to an all-False mask.
-    """
-    labels_arr = np.asarray(labels)
-    if certified_final is None:
-        return np.zeros(labels_arr.shape, dtype=bool), False
-    mask = np.asarray(certified_final, dtype=bool)
-    if mask.shape != labels_arr.shape:
-        return np.zeros(labels_arr.shape, dtype=bool), False
-    return mask, True
+from live.artifacts import _certified_mask_for_free_space
 
 
 def _fusion_record(backend: object) -> dict | None:

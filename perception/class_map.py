@@ -6,7 +6,7 @@ so looking up names is the only safe way to transfer labels.
 
 Default rules (overridable via ``rules=``):
 
-- floor: floor, road, sidewalk, path, rug, carpet, grass, earth, field, sand
+- floor: floor, sidewalk, path, rug, carpet
 - wall: wall, building, house, skyscraper, fence
 - obstacle: person, car, chair, table, pole, tree, stairs, step, door,
   windowpane and similar named objects (see DEFAULT_RULES)
@@ -29,15 +29,10 @@ from core.config import MASK_FLOOR, MASK_WALL, MASK_OBSTACLE, MASK_OTHER
 DEFAULT_RULES: dict[int, tuple[str, ...]] = {
     MASK_FLOOR: (
         "floor",
-        "road",
         "sidewalk",
         "path",
         "rug",
         "carpet",
-        "grass",
-        "earth",
-        "field",
-        "sand",
     ),
     MASK_WALL: (
         "wall",

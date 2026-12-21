@@ -9,6 +9,9 @@ as status codes in :class:`FrameOutputs`.
 from __future__ import annotations
 
 import time
+import threading
+import math
+from copy import deepcopy
 from typing import Any, Optional
 import numpy as np
 
@@ -17,6 +20,8 @@ from geometry.ground_plane import FitStatus
 from geometry.lift import LiftResult, lift_frame
 from geometry.scale import ScaleEstimator
 from perception.interfaces import DepthOutput, Det2D, FrameOutputs, SegOutput
+from perception.detector_veto import detection_veto_mask
+from perception.execution import BackendResult, SameFrameExecutor
 from perception.postprocess import map_back, plain_resize_info, sanitize_depth
 
 
@@ -57,21 +62,47 @@ class PerceptionPipeline:
         floor_threshold: float | None = None,
         tau0_m: float = 0.10,
         tau1: float = 0.02,
+        conformal_depth_is_scaled: bool = False,
+        parallel_inference: bool = False,
+        joint_perception: Any | None = None,
     ) -> None:
+        if joint_perception is not None and (seg is not None or detector is not None):
+            raise ValueError("joint_perception replaces both segmentation and detector backends")
         self.seg = seg
         self.depth = depth
         self.detector = detector
+        self.joint_perception = joint_perception
         self.K = K
         self.mount = mount
         self.estimator = estimator
         self.rng = rng if rng is not None else np.random.default_rng(0)
+        self._initial_rng_state = deepcopy(self.rng.bit_generator.state)
         self.ransac_cfg = ransac_cfg
         self.conformal_depth = conformal_depth
         self.floor_threshold = floor_threshold
         self.tau0_m = float(tau0_m)
         self.tau1 = float(tau1)
+        self.conformal_depth_is_scaled = bool(conformal_depth_is_scaled)
+        self._execution = SameFrameExecutor(parallel=parallel_inference)
+        self._run_lock = threading.Lock()
 
     def run(
+        self,
+        image_rgb: np.ndarray,
+        **kwargs: Any,
+    ) -> FrameOutputs:
+        """Run one frame; overlapping calls fail closed without sharing state."""
+        if not self._run_lock.acquire(blocking=False):
+            image = np.asarray(image_rgb)
+            hw = image.shape[:2] if image.ndim >= 2 else (0, 0)
+            return FrameOutputs(tuple(hw), None, None, [], None,
+                                statuses={"execution": "error:execution:busy"})
+        try:
+            return self._run(image_rgb, **kwargs)
+        finally:
+            self._run_lock.release()
+
+    def _run(
         self,
         image_rgb: np.ndarray,
         *,
@@ -79,6 +110,8 @@ class PerceptionPipeline:
         floor_threshold: float | None = None,
         tau0_m: float | None = None,
         tau1: float | None = None,
+        image_support_mask: np.ndarray | None = None,
+        deadline_s: float | None = None,
     ) -> FrameOutputs:
         """Run all stages. Never raises; failures become status codes."""
         timings: dict[str, float] = {}
@@ -98,6 +131,7 @@ class PerceptionPipeline:
         vetoed: np.ndarray | None = None
         pessimistic_pointmap_g: np.ndarray | None = None
         conformal_upper_pointmap_g: np.ndarray | None = None
+        detector_veto: np.ndarray | None = None
 
         image = np.asarray(image_rgb)
         if image.ndim != 3 or image.shape[2] != 3 or image.dtype != np.uint8:
@@ -119,14 +153,78 @@ class PerceptionPipeline:
             )
 
         h, w = int(image.shape[0]), int(image.shape[1])
+        if deadline_s is not None and (
+            isinstance(deadline_s, (bool, np.bool_))
+            or not isinstance(deadline_s, (int, float, np.floating))
+            or not math.isfinite(deadline_s)
+        ):
+            statuses["input"] = "error:input:deadline must be a finite monotonic timestamp"
+            return FrameOutputs((h, w), None, None, [], None,
+                                timings={"total": (time.perf_counter() - overall_start) * 1000.0},
+                                statuses=statuses)
+        if deadline_s is not None and time.monotonic() >= deadline_s:
+            statuses["freshness"] = "expired:before inference"
+            for stage in ("seg", "depth", "detector", "lift"):
+                statuses[stage] = "skipped:frame expired"
+            return FrameOutputs((h, w), None, None, [], None,
+                                timings={"total": (time.perf_counter() - overall_start) * 1000.0},
+                                statuses=statuses)
+        support = np.ones((h, w), dtype=bool)
+        if image_support_mask is not None:
+            candidate_support = np.asarray(image_support_mask)
+            if candidate_support.shape != (h, w) or candidate_support.dtype != bool:
+                statuses["input"] = "error:input:invalid image support mask"
+                return FrameOutputs((h, w), None, None, [], None,
+                                    timings={"total": (time.perf_counter() - overall_start) * 1000.0},
+                                    statuses=statuses)
+            support = candidate_support
+
+        # Only independent raw model calls may overlap. Validation, sky-depth
+        # sanitation, detector veto, and stateful geometry remain ordered.
+        start = time.perf_counter()
+        try:
+            backend_results = self._execution.run(
+                {"seg": self.joint_perception if self.joint_perception is not None else self.seg,
+                 "depth": self.depth, "detector": self.detector}, image
+            )
+        except Exception as exc:
+            statuses["execution"] = _error_code("execution", exc)
+            for stage in ("seg", "depth", "detector", "lift"):
+                statuses[stage] = "skipped:execution unavailable"
+            return FrameOutputs((h, w), None, None, [], None,
+                                timings={"total": (time.perf_counter() - overall_start) * 1000.0},
+                                statuses=statuses)
+        timings["inference"] = (time.perf_counter() - start) * 1000.0
+        if self.joint_perception is not None:
+            joint = backend_results["seg"]
+            timings["joint"] = joint.elapsed_ms
+            try:
+                if joint.error is not None:
+                    raise joint.error
+                if not isinstance(joint.value, tuple) or len(joint.value) != 2:
+                    raise ValueError("joint perception must return (SegOutput, detections)")
+                joint_seg, joint_detections = joint.value
+                if not isinstance(joint_seg, SegOutput):
+                    raise ValueError("joint perception must return a SegOutput")
+                joint_detections = list(joint_detections)
+                # Shared model time is recorded once as joint; seg/detector
+                # retain the cost of their ordered validation/postprocessing.
+                backend_results["seg"] = BackendResult(value=joint_seg)
+                backend_results["detector"] = BackendResult(value=joint_detections)
+            except Exception as exc:
+                backend_results["seg"] = BackendResult(error=exc)
+                backend_results["detector"] = BackendResult(error=exc)
 
         # --- Segmentation ---
         start = time.perf_counter()
         try:
-            if self.seg is None:
+            if self.seg is None and self.joint_perception is None:
                 statuses["seg"] = "skipped:backend is None"
             else:
-                candidate = self.seg.predict(image)
+                result = backend_results["seg"]
+                if result.error is not None:
+                    raise result.error
+                candidate = result.value
                 errors = candidate.validate()
                 if errors:
                     statuses["seg"] = "invalid:" + "; ".join(errors)
@@ -136,10 +234,16 @@ class PerceptionPipeline:
                     )
                 else:
                     seg_output = candidate
+                    if not np.all(support):
+                        labels = candidate.labels.copy()
+                        labels[~support] = 4
+                        sky = (~support if candidate.sky_mask is None
+                               else candidate.sky_mask | ~support)
+                        seg_output = SegOutput(labels=labels, probs=candidate.probs, sky_mask=sky)
                     statuses["seg"] = "OK"
         except Exception as exc:  # noqa: BLE001 - pipeline contract is non-raising
             statuses["seg"] = _error_code("seg", exc)
-        timings["seg"] = (time.perf_counter() - start) * 1000.0
+        timings["seg"] = backend_results["seg"].elapsed_ms + (time.perf_counter() - start) * 1000.0
 
         # --- Depth ---
         start = time.perf_counter()
@@ -147,7 +251,10 @@ class PerceptionPipeline:
             if self.depth is None:
                 statuses["depth"] = "skipped:backend is None"
             else:
-                candidate = self.depth.predict(image)
+                result = backend_results["depth"]
+                if result.error is not None:
+                    raise result.error
+                candidate = result.value
                 errors = candidate.validate()
                 if errors:
                     statuses["depth"] = "invalid:" + "; ".join(errors)
@@ -163,6 +270,7 @@ class PerceptionPipeline:
                             candidate.max_range_m,
                             seg_output.sky_mask if seg_output is not None else None,
                         )
+                        sanitized[~support] = np.nan
                         depth_output = DepthOutput(
                             depth_m=sanitized,
                             max_range_m=candidate.max_range_m,
@@ -171,15 +279,18 @@ class PerceptionPipeline:
                         statuses["depth"] = "OK"
         except Exception as exc:  # noqa: BLE001
             statuses["depth"] = _error_code("depth", exc)
-        timings["depth"] = (time.perf_counter() - start) * 1000.0
+        timings["depth"] = backend_results["depth"].elapsed_ms + (time.perf_counter() - start) * 1000.0
 
         # --- Detection ---
         start = time.perf_counter()
         try:
-            if self.detector is None:
+            if self.detector is None and self.joint_perception is None:
                 statuses["detector"] = "skipped:backend is None"
             else:
-                candidate_dets = list(self.detector.predict(image))
+                result = backend_results["detector"]
+                if result.error is not None:
+                    raise result.error
+                candidate_dets = result.value
                 det_errors: list[str] = []
                 valid_dets: list[Det2D] = []
                 for det in candidate_dets:
@@ -192,7 +303,30 @@ class PerceptionPipeline:
                 statuses["detector"] = "OK" if not det_errors else "invalid:" + "; ".join(det_errors)
         except Exception as exc:  # noqa: BLE001
             statuses["detector"] = _error_code("detector", exc)
-        timings["detector"] = (time.perf_counter() - start) * 1000.0
+        timings["detector"] = backend_results["detector"].elapsed_ms + (time.perf_counter() - start) * 1000.0
+
+        # Raw native inference cannot be interrupted safely. Once it returns,
+        # avoid allocating point clouds or updating scale/RNG state for an
+        # observation that can no longer authorize a current decision. Offline
+        # full-pipeline benchmarks omit this optional live deadline.
+        if deadline_s is not None and time.monotonic() >= deadline_s:
+            statuses["freshness"] = "expired:before geometry"
+            statuses["lift"] = "skipped:frame expired before geometry"
+            timings["lift"] = 0.0
+            timings["total"] = (time.perf_counter() - overall_start) * 1000.0
+            return FrameOutputs(
+                image_size=(h, w), seg=seg_output, depth=depth_output,
+                detections=detections, lift=None, timings=timings, statuses=statuses,
+            )
+
+        # Exclude detector evidence before floor-plane fitting as well as BEV.
+        # Probabilities remain the segmenter's calibrated distribution.
+        detector_veto = detection_veto_mask(detections, (h, w))
+        if seg_output is not None and np.any(detector_veto):
+            labels = seg_output.labels.copy()
+            labels[detector_veto] = 3
+            seg_output = SegOutput(labels=labels, probs=seg_output.probs,
+                                   sky_mask=seg_output.sky_mask)
 
         # --- Lift ---
         start = time.perf_counter()
@@ -222,28 +356,41 @@ class PerceptionPipeline:
                 # Optional conformal floor certification, geometric veto, and pessimistic point map
                 if fthresh is not None:
                     try:
-                        import math
                         from calibration.conformal_floor import certified_floor
                         from calibration.geometric_veto import veto_floor_mask
                         from geometry.camera import backproject
                         from geometry.frames import camera_to_ground
 
                         if hasattr(seg_output, "probs") and seg_output.probs is not None:
-                            c_floor = certified_floor(seg_output.probs, fthresh)
+                            c_floor = certified_floor(seg_output.probs, fthresh) & (labels == 1)
                         else:
-                            c_floor = labels == 1
+                            raise ValueError("floor certification requires probabilities")
+                        if seg_output.sky_mask is not None:
+                            c_floor &= ~seg_output.sky_mask
+                        c_floor &= ~detector_veto
 
                         if lift_result.point_map_g is not None:
                             certified_final, vetoed = veto_floor_mask(
                                 c_floor, lift_result.point_map_g, tau0_m=t0, tau1=t1
                             )
                         else:
-                            certified_final = c_floor
-                            vetoed = np.zeros_like(c_floor, dtype=bool)
+                            raise ValueError("floor certification requires a lifted point map")
 
-                        if cdepth is not None and getattr(cdepth, "_fitted", False):
-                            c_pred = cdepth.predict(depth_output.depth_m.reshape(-1))
-                            s_scale = lift_result.scale_result.s
+                        if cdepth is not None:
+                            if not getattr(cdepth, "_fitted", False):
+                                raise ValueError("depth calibration is not fitted")
+                            calibration_depth = (lift_result.scaled_depth if self.conformal_depth_is_scaled
+                                                 else depth_output.depth_m)
+                            c_pred = cdepth.predict(calibration_depth.reshape(-1))
+                            valid_depth = np.isfinite(calibration_depth.reshape(-1)) & (calibration_depth.reshape(-1) > 0)
+                            lower = np.asarray(c_pred.lower).reshape(-1)
+                            q = np.asarray(c_pred.quantile).reshape(-1)
+                            if lower.shape != valid_depth.shape or q.shape != valid_depth.shape:
+                                raise ValueError("depth interval shape does not match depth map")
+                            if np.any(valid_depth & (~np.isfinite(lower) | (lower <= 0)
+                                                     | ~np.isfinite(q) | (q < 0) | (q >= 1))):
+                                raise ValueError("depth interval has degenerate obstacle lower bounds")
+                            s_scale = 1.0 if self.conformal_depth_is_scaled else lift_result.scale_result.s
                             if lift_result.plane_fit.status == FitStatus.OK:
                                 n_norm = lift_result.plane_fit.n
                             else:
@@ -266,8 +413,13 @@ class PerceptionPipeline:
                             conformal_upper_pointmap_g = _ground_bound(
                                 c_pred.upper.reshape(depth_output.depth_m.shape)
                             )
+                        statuses["conformal"] = "OK"
                     except Exception as c_exc:  # noqa: BLE001
                         statuses["conformal"] = _error_code("conformal", c_exc)
+                        certified_final = np.zeros((h, w), dtype=bool)
+                        vetoed = np.ones((h, w), dtype=bool)
+                        pessimistic_pointmap_g = None
+                        conformal_upper_pointmap_g = None
         except Exception as exc:  # noqa: BLE001
             statuses["lift"] = _error_code("lift", exc)
         timings["lift"] = (time.perf_counter() - start) * 1000.0
@@ -285,11 +437,56 @@ class PerceptionPipeline:
             vetoed=vetoed,
             pessimistic_pointmap_g=pessimistic_pointmap_g,
             conformal_upper_pointmap_g=conformal_upper_pointmap_g,
+            detector_veto=detector_veto,
         )
 
     def reset(self) -> None:
-        """Reset the scale estimator state (keeps configuration)."""
-        self.estimator = ScaleEstimator(self.mount, self.estimator.cfg)
+        """Restore initial scale and random state for an independent route."""
+        if not self._run_lock.acquire(blocking=False):
+            raise RuntimeError("cannot reset while a perception frame or warmup is running")
+        try:
+            self.estimator = ScaleEstimator(self.mount, self.estimator.cfg)
+            self.rng.bit_generator.state = deepcopy(self._initial_rng_state)
+        finally:
+            self._run_lock.release()
+
+    def warmup(self, image_rgb: np.ndarray, iterations: int = 1) -> dict[str, Any]:
+        """Load/warm models separately from route state and steady timings.
+
+        Warm-up invokes the normal validation path and then restores the exact
+        scale estimator and RNG state. Geometry on a synthetic image need not
+        be valid, but every configured model branch must produce valid output.
+        """
+        if isinstance(iterations, bool) or not isinstance(iterations, int) or iterations < 1:
+            raise ValueError("warmup iterations must be a positive integer")
+        if not self._run_lock.acquire(blocking=False):
+            raise RuntimeError("cannot warm up while a perception frame is running")
+        started = time.perf_counter()
+        estimator_state = deepcopy(self.estimator.__dict__)
+        rng_state = deepcopy(self.rng.bit_generator.state)
+        frames: list[dict[str, Any]] = []
+        errors: list[str] = []
+        try:
+            for index in range(iterations):
+                output = self._run(image_rgb)
+                frames.append({"timings": dict(output.timings), "statuses": dict(output.statuses)})
+                for stage in ("seg", "depth", "detector"):
+                    code = output.statuses.get(stage, "missing")
+                    if code != "OK":
+                        errors.append(f"warmup frame {index + 1} {stage}: {code}")
+                if errors:
+                    break
+        finally:
+            self.estimator.__dict__.clear()
+            self.estimator.__dict__.update(estimator_state)
+            self.rng.bit_generator.state = rng_state
+            self._run_lock.release()
+        return {"iterations": len(frames), "total_ms": (time.perf_counter() - started) * 1000.0,
+                "frames": frames, "errors": errors}
+
+    def close(self) -> None:
+        """Stop accepting model work and invalidate an in-flight frame."""
+        self._execution.close()
 
 
 __all__ = ["PerceptionPipeline", "align_depth_to_image", "FitStatus"]

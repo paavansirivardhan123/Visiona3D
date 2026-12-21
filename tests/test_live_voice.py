@@ -10,6 +10,8 @@ import threading
 import time
 import wave
 
+import pytest
+
 from live.voice import (
     MAX_TRANSCRIPT_CHARS,
     PushToTalkVoice,
@@ -132,6 +134,7 @@ class TestTranscribe:
             on_transcript=lambda _text: None,
             on_error=errors.append,
             autostart=False,
+            is_focused=lambda: True,
         )
         voice._sr = _FakeSR()
         voice._recognizer = _RaisingRecognizer()
@@ -150,6 +153,7 @@ class TestPushToTalkGating:
             on_transcript=events.append,
             on_listening=listening.append,
             autostart=False,
+            is_focused=lambda: True,
         )
         voice._running = True
         return voice, listening
@@ -159,7 +163,7 @@ class TestPushToTalkGating:
         voice, listening = self._voice(events)
         done = threading.Event()
 
-        def fake_transcribe(frames):
+        def fake_transcribe(frames, _generation=None):
             events.append(f"frames={len(frames)}")
             done.set()
 
@@ -179,7 +183,7 @@ class TestPushToTalkGating:
     def test_legacy_v_key_also_works(self):
         events = []
         voice, listening = self._voice(events)
-        voice._transcribe = lambda frames: events.append("called")
+        voice._transcribe = lambda frames, _generation=None: events.append("called")
         voice._on_press(_Key("v"))
         assert listening == [True]
         voice._running = False
@@ -194,7 +198,7 @@ class TestPushToTalkGating:
     def test_release_without_matching_press_is_ignored(self):
         events = []
         voice, listening = self._voice(events)
-        voice._transcribe = lambda frames: events.append("called")
+        voice._transcribe = lambda frames, _generation=None: events.append("called")
         voice._on_release(_Key("s"))
         time.sleep(0.05)
         assert listening == []
@@ -203,7 +207,7 @@ class TestPushToTalkGating:
     def test_short_tap_is_ignored(self):
         events = []
         voice, listening = self._voice(events)
-        voice._transcribe = lambda frames: events.append("called")
+        voice._transcribe = lambda frames, _generation=None: events.append("called")
         voice._on_press(_Key("s"))
         with voice._lock:
             voice._frames = [b"\x00\x00" * 10]
@@ -231,7 +235,163 @@ class TestPushToTalkGating:
             on_transcript=lambda _text: None,
             on_listening=lambda _active: (_ for _ in ()).throw(RuntimeError("boom")),
             autostart=False,
+            is_focused=lambda: True,
         )
         voice._running = True
         voice._on_press(_Key("s"))
         assert voice._active is True
+
+    def test_keys_in_another_app_never_start_capture(self):
+        listening = []
+        voice = PushToTalkVoice(
+            on_transcript=lambda _text: None,
+            on_listening=listening.append,
+            is_focused=lambda: False,
+        )
+        voice._running = True
+        voice._on_press(_Key("s"))
+        assert not voice._active
+        assert listening == []
+
+    def test_focus_loss_before_release_discards_the_recording(self):
+        focused = [True]
+        events, listening = [], []
+        voice = PushToTalkVoice(
+            on_transcript=events.append,
+            on_listening=listening.append,
+            is_focused=lambda: focused[0],
+        )
+        voice._running = True
+        voice._on_press(_Key("s"))
+        voice._started_ts -= 0.5
+        voice._frames = [b"\x00\x00" * 8000]
+        focused[0] = False
+        voice._on_release(_Key("s"))
+        assert listening == [True, False]
+        assert events == [] and voice._frames == []
+        assert not voice._processing
+
+    def test_focus_check_errors_fail_closed(self):
+        voice = PushToTalkVoice(
+            on_transcript=lambda _text: None,
+            is_focused=lambda: (_ for _ in ()).throw(RuntimeError("focus unavailable")),
+        )
+        voice._running = True
+        voice._on_press(_Key("s"))
+        assert not voice._active
+
+
+def test_capture_is_bounded_and_held_key_cannot_restart_it():
+    captured, listening = [], []
+    done = threading.Event()
+    voice = PushToTalkVoice(
+        on_transcript=lambda _text: None,
+        on_listening=listening.append,
+        is_focused=lambda: True,
+        max_capture_s=0.25,
+    )
+    voice._running = True
+    voice._on_press(_Key("s"))
+    voice._started_ts -= 0.5
+
+    def transcribe(frames, _generation=None):
+        captured.extend(frames)
+        voice._processing = False
+        done.set()
+
+    class Stream:
+        reads = 0
+
+        def read(self, _chunk, **_kwargs):
+            self.reads += 1
+            if self.reads > 4:
+                voice._running = False
+            return b"\x00\x00" * 1024
+
+    voice._transcribe = transcribe
+    voice._stream = Stream()
+    voice._capture_loop()
+    assert done.wait(1.0)
+    assert sum(map(len, captured)) <= 8000
+    assert listening == [True, False]
+    assert voice._held_key == "s"
+    voice._running = True
+    voice._on_press(_Key("s"))
+    assert not voice._active
+    voice._on_release(_Key("s"))
+    assert voice._held_key is None
+    assert listening == [True, False]
+
+
+def test_recognition_has_wall_timeout_and_cannot_create_repeated_stuck_requests():
+    entered, release = threading.Event(), threading.Event()
+    events, errors = [], []
+
+    class BlockedRecognizer(_FakeRecognizer):
+        def recognize_google(self, _audio, language=None):
+            entered.set()
+            release.wait(1.0)
+            return "go to the chair"
+
+    voice = PushToTalkVoice(
+        on_transcript=events.append,
+        on_error=errors.append,
+        is_focused=lambda: True,
+        recognition_timeout_s=0.02,
+    )
+    voice._running = True
+    voice.ready = True
+    voice._sr = _FakeSR()
+    voice._recognizer = BlockedRecognizer("")
+    try:
+        start = time.monotonic()
+        voice._transcribe([b"\x00\x00" * 8000])
+        assert entered.is_set()
+        assert time.monotonic() - start < 0.5
+        assert voice._recognizer.operation_timeout == 0.02
+        assert voice._recognition_blocked and not voice.ready
+        assert not voice._processing
+        assert "timed out" in errors[0]
+        voice._on_press(_Key("s"))
+        assert not voice._active
+    finally:
+        release.set()
+        voice._recognition_thread.join(timeout=1.0)
+        voice.stop()
+    assert events == []
+
+
+def test_late_transcript_from_stopped_session_is_never_dispatched():
+    entered, release = threading.Event(), threading.Event()
+    events = []
+
+    class DelayedRecognizer(_FakeRecognizer):
+        def recognize_google(self, _audio, language=None):
+            entered.set()
+            release.wait(1.0)
+            return "go to the chair"
+
+    voice = PushToTalkVoice(on_transcript=events.append, is_focused=lambda: True)
+    voice._running = True
+    voice._sr = _FakeSR()
+    voice._recognizer = DelayedRecognizer("")
+    thread = threading.Thread(target=voice._transcribe, args=([b"\x00\x00" * 8000],))
+    thread.start()
+    assert entered.wait(1.0)
+    voice.stop()
+    # Even if a new live session starts, the old request has the wrong token.
+    voice._running = True
+    release.set()
+    thread.join(timeout=1.0)
+    assert not thread.is_alive()
+    assert events == []
+    voice.stop()
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"keys": ()}, {"max_capture_s": float("inf")},
+    {"max_capture_s": 0}, {"recognition_timeout_s": float("nan")},
+])
+def test_voice_limits_reject_invalid_configuration(kwargs):
+    with pytest.raises(ValueError):
+        PushToTalkVoice(on_transcript=lambda _text: None, **kwargs)

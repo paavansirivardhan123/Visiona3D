@@ -95,6 +95,11 @@ class SegFormerBackend:
             raise ValueError(f"SegFormer expects RGB (H, W, 3), got {image.shape}")
         if image.dtype != np.uint8:
             raise ValueError(f"SegFormer expects uint8 RGB, got {image.dtype}")
+        # Parallel execution owns an immutable shared frame. Processors may
+        # expose their NumPy input as a writable Torch tensor, so give each
+        # backend its own writable preprocessing input.
+        if not image.flags.writeable:
+            image = image.copy()
         self._load()
 
         torch = self._torch
@@ -109,7 +114,9 @@ class SegFormerBackend:
             images=image, return_tensors="pt", **processor_kwargs
         )
         inputs = {k: v.to(self.device) for k, v in inputs.items()}
-        with torch.no_grad():
+        # Outputs leave this wrapper as NumPy arrays and never enter autograd.
+        # Inference mode also avoids view/version bookkeeping in these models.
+        with torch.inference_mode():
             logits = self._model(**inputs).logits[0]
             # Merge the 150 ADE classes into 4 at the model's low output
             # resolution, then upsample only 4 channels. Softmax over 150
@@ -120,7 +127,7 @@ class SegFormerBackend:
             probs_up = torch.nn.functional.interpolate(
                 probs_t, size=(h, w), mode="bilinear", align_corners=False
             )
-            sky_low = torch.zeros(logits.shape[1:], dtype=torch.bool)
+            sky_low = torch.zeros(logits.shape[1:], dtype=torch.bool, device=logits.device)
             argmax_low = logits.argmax(dim=0)
             for source_id in self._sky_ids:
                 sky_low |= argmax_low == int(source_id)

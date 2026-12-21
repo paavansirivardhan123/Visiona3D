@@ -79,7 +79,7 @@ def load_depth_interval(
         DepthIntervalConfigError: the file is unreadable or malformed, the
             provenance is missing, a synthetic artifact is used in a real run,
             the fitted model is inconsistent, or the pooled quantile is
-            unbounded/negative.
+            unbounded, negative, or >= 1 (a zero lower distance bound).
     """
     artifact_path = Path(path)
     try:
@@ -94,6 +94,13 @@ def load_depth_interval(
         raise DepthIntervalConfigError(
             f"depth interval {artifact_path} is not valid JSON: {exc}"
         ) from exc
+    return depth_interval_from_dict(payload, allow_fake=allow_fake)
+
+
+def depth_interval_from_dict(
+    payload: Any, *, allow_fake: bool = False,
+) -> RuntimeDepthInterval:
+    """Validate an embedded depth artifact with the same rules as the loader."""
     if not isinstance(payload, dict):
         raise DepthIntervalConfigError("depth interval must contain a JSON object")
 
@@ -147,10 +154,10 @@ def load_depth_interval(
             f"got {model.score!r}"
         )
     quantile = float(model.pooled_quantile_)
-    if not math.isfinite(quantile) or quantile < 0.0:
+    if not math.isfinite(quantile) or not 0.0 <= quantile < 1.0:
         raise DepthIntervalConfigError(
             "depth interval pooled quantile is unbounded or invalid; "
-            "calibrate on more labelled points"
+            "require 0 <= quantile < 1 to retain positive obstacle bounds"
         )
     if model.pooled_count_ < 1 or model.n_valid_ < 1:
         raise DepthIntervalConfigError(
@@ -161,6 +168,20 @@ def load_depth_interval(
             "depth interval calibration counts are inconsistent "
             f"(pooled_count={model.pooled_count_}, n_valid={model.n_valid_})"
         )
+    if model.n_invalid_ < 0:
+        raise DepthIntervalConfigError("depth interval invalid count is negative")
+    for group, group_q in model.group_quantiles_.items():
+        if not math.isfinite(group_q) or not 0.0 <= group_q < 1.0:
+            raise DepthIntervalConfigError(
+                f"depth interval group {group!r} quantile is unbounded or invalid; "
+                "require 0 <= quantile < 1"
+            )
+        if model.group_counts_.get(group, 0) < model.min_group_size:
+            raise DepthIntervalConfigError(
+                f"depth interval group {group!r} has inconsistent calibration counts"
+            )
+    if any(count < 0 or count > model.n_valid_ for count in model.group_counts_.values()):
+        raise DepthIntervalConfigError("depth interval group counts are inconsistent")
 
     return RuntimeDepthInterval(
         model=model,
@@ -174,5 +195,6 @@ __all__ = [
     "DepthIntervalConfigError",
     "RuntimeDepthInterval",
     "SCHEMA_VERSION",
+    "depth_interval_from_dict",
     "load_depth_interval",
 ]

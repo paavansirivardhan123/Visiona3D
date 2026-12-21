@@ -12,6 +12,7 @@ import numpy as np
 
 from live.overlay import decision_reason
 from live.runner import LiveRunner
+from live.metrics import RuntimeMetrics
 
 
 def _guidance(decision: str, reasons: list[str]) -> SimpleNamespace:
@@ -61,6 +62,7 @@ class _FakeSource:
 
 def _bare_runner(frames, fps: float, loop: bool = False) -> LiveRunner:
     runner = LiveRunner.__new__(LiveRunner)
+    runner.metrics = RuntimeMetrics()
     runner.config = SimpleNamespace(loop=loop, start_frame=0)
     runner.info = SimpleNamespace(fps=fps)
     runner.source = _FakeSource(frames)
@@ -69,6 +71,10 @@ def _bare_runner(frames, fps: float, loop: bool = False) -> LiveRunner:
     runner._frame = None
     runner._capture_done = False
     runner._capture_index = 0
+    runner._source_epoch = 0
+    runner._frame_epoch = 0
+    runner._safety_lock = threading.RLock()
+    runner._issue_stop = lambda _reason: None
     runner._resize = lambda frame: frame
     return runner
 

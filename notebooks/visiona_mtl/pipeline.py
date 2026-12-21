@@ -6,7 +6,8 @@ import os
 import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
+import stat
 
 import cv2
 import numpy as np
@@ -224,7 +225,11 @@ def evaluate_semantic_records(predict_fn, records, base: Path, limit: int | None
         img = cv2.imread(str(Path(base) / r["image"]))
         gt = cv2.imread(str(Path(base) / r["sem_mask"]), cv2.IMREAD_UNCHANGED)
         if img is None or gt is None:
-            continue
+            raise ValueError(f"evaluation pair is missing/unreadable: {r['image']} / {r['sem_mask']}")
+        if gt.ndim == 3 and gt.shape[2] == 1:
+            gt = gt[..., 0]
+        if gt.ndim != 2:
+            raise ValueError(f"evaluation mask must be single-channel: {r['sem_mask']}")
         rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
         t0 = time.perf_counter()
         pred = predict_fn(rgb)
@@ -237,7 +242,7 @@ def evaluate_semantic_records(predict_fn, records, base: Path, limit: int | None
     return out
 
 
-def segformer_predict_fn(weights_dir: Path, input_size: int = 256):
+def segformer_predict_fn(weights_dir: Path, input_size: int = 256, *, device: str = "cpu"):
     """The EXISTING system's segmentation (SegFormer-B0) mapped to our ids, for the three-way comparison.
 
     Existing labels: 1 floor, 2 wall, 3 obstacle, 4 other (+ a sky mask). Mapped: floor->0, wall->3, sky->7, everything
@@ -245,7 +250,7 @@ def segformer_predict_fn(weights_dir: Path, input_size: int = 256):
     comparable; false-walkable is comparable only through the floor class).
     """
     from perception.seg_backend import SegFormerBackend
-    backend = SegFormerBackend(weights_dir=weights_dir, input_size=input_size)
+    backend = SegFormerBackend(weights_dir=weights_dir, input_size=input_size, device=device)
 
     def fn(rgb):
         out = backend.predict(rgb)
@@ -260,13 +265,21 @@ def segformer_predict_fn(weights_dir: Path, input_size: int = 256):
 # ------------------------------------------------------------------------------------------------
 # speed benchmark helper (CPU latency of any callable on one image)
 # ------------------------------------------------------------------------------------------------
-def time_callable(fn, repeat: int = 15, warmup: int = 3):
+def time_callable(fn, repeat: int = 15, warmup: int = 3, *, synchronize=None):
+    if isinstance(repeat, bool) or not isinstance(repeat, int) or repeat < 1:
+        raise ValueError("repeat must be a positive integer")
+    if isinstance(warmup, bool) or not isinstance(warmup, int) or warmup < 0:
+        raise ValueError("warmup must be a non-negative integer")
     for _ in range(warmup):
         fn()
     ts = []
     for _ in range(repeat):
+        if synchronize is not None:
+            synchronize()
         t0 = time.perf_counter()
         fn()
+        if synchronize is not None:
+            synchronize()
         ts.append((time.perf_counter() - t0) * 1000.0)
     a = np.asarray(ts)
     return {"mean_ms": float(a.mean()), "median_ms": float(np.median(a)), "p95_ms": float(np.percentile(a, 95)),
@@ -325,26 +338,89 @@ def remote_zip_infos(url: str):
     return zipfile.ZipFile(f).infolist(), f
 
 
+def safe_zip_destination(out_root: Path, name: str) -> Path:
+    """Validate ZIP names with both POSIX and Windows rules, including existing symlink parents."""
+    normalized = name.replace("\\", "/")
+    parts = PurePosixPath(normalized)
+    if not normalized or "\x00" in normalized or parts.is_absolute() or PureWindowsPath(name).drive:
+        raise ValueError(f"unsafe archive member: {name!r}")
+    if any(p in {"..", "."} or ":" in p or (p and (p.rstrip(" .") != p or PureWindowsPath(p).is_reserved()))
+           for p in normalized.split("/")):
+        raise ValueError(f"unsafe archive member: {name!r}")
+    root = Path(out_root).resolve()
+    dst = (root / normalized).resolve()
+    if dst == root or not dst.is_relative_to(root):
+        raise ValueError(f"archive member escapes output directory: {name!r}")
+    return dst
+
+
+def _zip_destinations(infos, out_root, strip_prefix="", max_member_bytes=512 * 1024 * 1024):
+    destinations, seen = [], set()
+    for info in infos:
+        name = info.filename
+        if strip_prefix:
+            if not name.startswith(strip_prefix):
+                raise ValueError(f"archive member is outside required prefix: {name!r}")
+            name = name[len(strip_prefix):]
+        dst = safe_zip_destination(out_root, name)
+        mode = (info.external_attr >> 16) & 0o170000
+        if mode not in (0, stat.S_IFREG, stat.S_IFDIR) or info.flag_bits & 1:
+            raise ValueError(f"unsupported archive member: {info.filename!r}")
+        if (info.compress_type not in (0, 8) or info.file_size < 0 or info.file_size > max_member_bytes
+                or info.compress_size < 0 or info.compress_size > max_member_bytes * 2):
+            raise ValueError(f"unsupported archive compression/size: {info.filename!r}")
+        if dst in seen:
+            raise ValueError(f"duplicate archive destination: {info.filename!r}")
+        seen.add(dst)
+        destinations.append((info, dst))
+    return destinations
+
+
+def extract_zip_safely(archive, out_root: Path, members=None):
+    """Extract only regular files/directories inside out_root; validate all destinations before writing any."""
+    import zipfile
+    with zipfile.ZipFile(archive) as zf:
+        infos = zf.infolist() if members is None else [zf.getinfo(n) for n in members]
+        destinations = _zip_destinations(infos, out_root)
+        for info, dst in destinations:
+            if info.is_dir():
+                dst.mkdir(parents=True, exist_ok=True)
+            else:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(zf.read(info))  # ZipFile verifies uncompressed size and CRC.
+
+
 def fetch_zip_members(url: str, infos, out_root: Path, strip_prefix: str = "", workers: int = 8, retries: int = 3):
     """Download and decompress only `infos` (ZipInfo objects) from the remote zip into out_root (parallel range GETs).
     Verifies each member's CRC32 and size. Returns (ok_count, failed_names)."""
     import struct
     import zlib
+    destinations = _zip_destinations(list(infos), out_root, strip_prefix)
     f = HTTPRangeFile(url)
-    out_root = Path(out_root)
 
-    def one(info):
-        name = info.filename[len(strip_prefix):] if strip_prefix and info.filename.startswith(strip_prefix) else info.filename
-        dst = out_root / name
-        if dst.exists() and dst.stat().st_size == info.file_size:
+    def one(pair):
+        info, dst = pair
+        if info.is_dir():
+            dst.mkdir(parents=True, exist_ok=True)
             return None
+        if dst.exists() and dst.stat().st_size == info.file_size:
+            if (zlib.crc32(dst.read_bytes()) & 0xFFFFFFFF) == info.CRC:
+                return None
         for _ in range(retries):
             try:
                 head = f._range(info.header_offset, info.header_offset + 29)          # local file header is 30 bytes
                 n_len, e_len = struct.unpack("<HH", head[26:30])
                 start = info.header_offset + 30 + n_len + e_len
                 raw = f._range(start, start + info.compress_size - 1) if info.compress_size else b""
-                data = raw if info.compress_type == 0 else zlib.decompressobj(-15).decompress(raw)
+                if head[:4] != b"PK\x03\x04":
+                    raise IOError("invalid ZIP local header")
+                if info.compress_type == 0:
+                    data = raw
+                else:
+                    decompressor = zlib.decompressobj(-15)
+                    data = decompressor.decompress(raw, info.file_size + 1)
+                    if not decompressor.eof or decompressor.unconsumed_tail or decompressor.unused_data:
+                        raise IOError("invalid or oversized compressed ZIP member")
                 if len(data) != info.file_size or (zlib.crc32(data) & 0xFFFFFFFF) != info.CRC:
                     raise IOError("size or CRC mismatch")
                 dst.parent.mkdir(parents=True, exist_ok=True)
@@ -355,8 +431,8 @@ def fetch_zip_members(url: str, infos, out_root: Path, strip_prefix: str = "", w
         return info.filename
 
     with ThreadPoolExecutor(workers) as ex:
-        failed = [x for x in ex.map(one, infos) if x]
-    return len(list(infos)) - len(failed), failed
+        failed = [x for x in ex.map(one, destinations) if x]
+    return len(destinations) - len(failed), failed
 
 
 # ------------------------------------------------------------------------------------------------
@@ -382,21 +458,134 @@ def unified_predict_fn(model, device, imgsz: int = 416, threshold: float = 0.5):
     return fn
 
 
-def make_semantic_val_fn(val_sets: dict, base: Path, device, per_set: int = 100, imgsz: int = 416):
-    """val_sets: {name: records}. Returns val_fn(model) -> {"score": mean of each set's mIoU, "per_set": {...}} using a fixed
-    subset of `per_set` images per set so the score is comparable between epochs. Never touches training data."""
+def checkpoint_eligibility(semantic_metrics, instance_metrics, baseline, min_instance_retention=0.95,
+                           max_false_walkable=0.05, max_hazard_miss=0.20,
+                           min_path_recall=0.60, min_path_iou=0.30, min_floor_recall=0.60):
+    """Research selection limits, including positive evidence of usable floor/path predictions.
+
+    Every source with positive labeled support must pass its class limit. Partial-label sources cannot provide
+    evidence for classes they do not supervise. These experimental limits are not a navigation safety certificate.
+    """
+    from numbers import Real
+
+    def unit(value):
+        return (not isinstance(value, (bool, np.bool_)) and isinstance(value, Real)
+                and np.isfinite(value) and 0 <= value <= 1)
+
+    limits = (min_instance_retention, max_false_walkable, max_hazard_miss,
+              min_path_recall, min_path_iou, min_floor_recall)
+    reasons = []
+    if not all(unit(limit) for limit in limits) or min_instance_retention <= 0:
+        raise ValueError("invalid checkpoint selection limits")
+    for key in ("box_map50_95", "mask_map50_95"):
+        base = baseline.get(key)
+        value = instance_metrics.get(key)
+        if not unit(base) or base <= 0 or not unit(value):
+            reasons.append(f"missing or uninformative instance metric: {key}")
+        elif value < min_instance_retention * base:
+            reasons.append(f"instance retention failed: {key}")
+    risks = [s["false_walkable_of_predicted_walkable"] for s in semantic_metrics.values()
+             if s.get("false_walkable_of_predicted_walkable") is not None]
+    if not risks:
+        reasons.append("no false-walkable validation evidence")
+    elif any(not unit(r) or r > max_false_walkable for r in risks):
+        reasons.append("false-walkable limit exceeded")
+
+    def supported_class(name):
+        rows = [s.get("per_class", {}).get(name, {}) for s in semantic_metrics.values()]
+        return [r for r in rows if (not isinstance(r.get("ground_truth_pixels"), (bool, np.bool_))
+                and isinstance(r.get("ground_truth_pixels"), (int, np.integer))
+                and r["ground_truth_pixels"] > 0)]
+
+    for name, gates in (("walkable_path", (("pixel_recall", min_path_recall), ("iou", min_path_iou))),
+                        ("floor", (("pixel_recall", min_floor_recall),))):
+        evidence = supported_class(name)
+        if not evidence:
+            reasons.append(f"no labeled validation support for {name}")
+        else:
+            for metric, minimum in gates:
+                if any(not unit(row.get(metric)) or row[metric] < minimum for row in evidence):
+                    reasons.append(f"{name} {metric} below minimum")
+    for hazard in ("glass", "staircase"):
+        evidence = supported_class(hazard)
+        if not evidence:
+            reasons.append(f"no labeled validation support for {hazard}")
+        elif any(not unit(row.get("pixel_miss_rate")) or row["pixel_miss_rate"] > max_hazard_miss
+                 for row in evidence):
+            reasons.append(f"hazard miss limit exceeded: {hazard}")
+    return not reasons, reasons
+
+
+def make_semantic_val_fn(val_sets: dict, base: Path, device, per_set: int = 100, imgsz: int = 416,
+                          instance_val_fn=None, baseline=None, selection_limits=None,
+                          report_diagnostics: bool = False, diagnostics_dir: Path | None = None):
+    """Fixed semantic validation plus instance-retention/hazard gates for best-checkpoint selection.
+
+    By default, the instance callback runs only for a semantic score better than fit's current best. Missing retention evidence
+    makes a candidate ineligible; training can still save last/stage checkpoints for investigation.
+    With report_diagnostics enabled, every validation also measures instance retention and returns full semantic
+    metrics. Optional numbered JSON reports preserve each validation call across resumes; these call indices are
+    not epoch numbers. Diagnostic measurement does not change checkpoint eligibility or selection reasons.
+    """
+    if any("test" in name.lower() for name in val_sets):
+        raise ValueError("final test sets must never be used for checkpoint selection")
+    if any(str(r.get("source", "")).lower().endswith("_test") for rows in val_sets.values() for r in rows):
+        raise ValueError("final test records must never be used for checkpoint selection")
+    if per_set <= 0:
+        raise ValueError("per_set must be positive")
     subsets = {k: list(v)[:per_set] for k, v in val_sets.items() if len(v)}
+    report_dir = Path(diagnostics_dir) if report_diagnostics and diagnostics_dir is not None else None
+    report_index = 0
+    if report_dir is not None:
+        report_dir.mkdir(parents=True, exist_ok=True)
+        indices = [int(p.stem.removeprefix("validation_")) for p in report_dir.glob("validation_*.json")
+                   if p.stem.removeprefix("validation_").isdigit()]
+        report_index = max(indices, default=0)
+
+    def finish(result, metrics, instance):
+        nonlocal report_index
+        if report_diagnostics:
+            result.update(semantic=metrics, instance=instance)
+        if report_dir is not None:
+            report_index += 1
+            path = report_dir / f"validation_{report_index:04d}.json"
+            result["diagnostic_path"] = str(path)
+            report = {"validation_call": report_index, "validation": result}
+            # An empty/unscorable selection set can produce NaN. Keep the checkpoint's result intact, but write
+            # standards-compliant JSON so diagnostic tools can read that report without special NaN support.
+            if not np.isfinite(result["score"]):
+                report["validation"] = {**result, "score": None}
+            temporary = path.with_suffix(".tmp")
+            temporary.write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
+            temporary.replace(path)
+        return result
 
     def val_fn(model):
         was_training = model.training
         model.eval()
-        per = {}
-        for name, recs in subsets.items():
-            s = evaluate_semantic_records(unified_predict_fn(model, device, imgsz), recs, base, imgsz=imgsz)
-            per[name] = s["miou"]
-        model.train(was_training)
+        metrics = {}
+        try:
+            for name, recs in subsets.items():
+                metrics[name] = evaluate_semantic_records(unified_predict_fn(model, device, imgsz), recs, base, imgsz=imgsz)
+        finally:
+            model.train(was_training)
+        per = {name: s["miou"] for name, s in metrics.items()}
         vals = [v for v in per.values() if v is not None]
-        return {"score": float(sum(vals) / len(vals)) if vals else 0.0, "per_set": per}
+        score = float(sum(vals) / len(vals)) if vals else float("nan")
+        instance = {} if not report_diagnostics or instance_val_fn is None else instance_val_fn(model)
+        if not np.isfinite(score) or score <= val_fn.best_score:
+            return finish({"score": score, "per_set": per, "eligible": False,
+                           "reasons": ["semantic score did not improve"]}, metrics, instance)
+        stand_in = {"box_map50_95": 1.0, "mask_map50_95": 1.0}
+        semantic_eligible, reasons = checkpoint_eligibility(metrics, stand_in, stand_in, **(selection_limits or {}))
+        if not semantic_eligible:
+            return finish({"score": score, "per_set": per, "eligible": False, "reasons": reasons}, metrics, instance)
+        if not report_diagnostics:
+            instance = {} if instance_val_fn is None else instance_val_fn(model)
+        eligible, reasons = checkpoint_eligibility(metrics, instance, baseline or {}, **(selection_limits or {}))
+        return finish({"score": score, "per_set": per, "eligible": eligible, "reasons": reasons,
+                       "instance": instance}, metrics, instance)
+    val_fn.best_score = -float("inf")
     return val_fn
 
 

@@ -141,13 +141,13 @@ class TestGoalArrival:
             stable_frames=3,
         )
         near = _obs("couch", 1.4, track_id=7)
-        assert tracker.update(near) is None
-        assert tracker.update(near) is None
-        message = tracker.update(near)
+        assert tracker.update(near, reachable=True, geometry_valid=True) is None
+        assert tracker.update(near, reachable=True, geometry_valid=True) is None
+        message = tracker.update(near, reachable=True, geometry_valid=True)
         assert message is not None
         assert message.startswith("You have reached your goal destination.")
         assert "couch" in message
-        assert tracker.update(near) is None
+        assert tracker.update(near, reachable=True, geometry_valid=True) is None
         assert tracker.active is False
 
     def test_arrival_does_not_fire_above_threshold(self):
@@ -157,8 +157,8 @@ class TestGoalArrival:
             stable_frames=2,
         )
         far = _obs("chair", 1.6)
-        assert tracker.update(far) is None
-        assert tracker.update(far) is None
+        assert tracker.update(far, reachable=True, geometry_valid=True) is None
+        assert tracker.update(far, reachable=True, geometry_valid=True) is None
         assert tracker.active is True
 
     def test_distance_above_threshold_resets_streak(self):
@@ -169,12 +169,12 @@ class TestGoalArrival:
         )
         near = _obs("chair", 1.2, track_id=4)
         far = _obs("chair", 2.0, track_id=4)
-        assert tracker.update(near) is None
-        assert tracker.update(near) is None
-        assert tracker.update(far) is None
-        assert tracker.update(near) is None
-        assert tracker.update(near) is None
-        assert tracker.update(near) is not None
+        assert tracker.update(near, reachable=True, geometry_valid=True) is None
+        assert tracker.update(near, reachable=True, geometry_valid=True) is None
+        assert tracker.update(far, reachable=True, geometry_valid=True) is None
+        assert tracker.update(near, reachable=True, geometry_valid=True) is None
+        assert tracker.update(near, reachable=True, geometry_valid=True) is None
+        assert tracker.update(near, reachable=True, geometry_valid=True) is not None
 
     def test_track_change_resets_streak(self):
         tracker = GoalTracker(
@@ -184,11 +184,11 @@ class TestGoalArrival:
         )
         first = _obs("chair", 1.2, track_id=1)
         second = _obs("bench", 1.2, track_id=2)
-        assert tracker.update(first) is None
-        assert tracker.update(first) is None
-        assert tracker.update(second) is None
-        assert tracker.update(second) is None
-        assert tracker.update(second) is not None
+        assert tracker.update(first, reachable=True, geometry_valid=True) is None
+        assert tracker.update(first, reachable=True, geometry_valid=True) is None
+        assert tracker.update(second, reachable=True, geometry_valid=True) is None
+        assert tracker.update(second, reachable=True, geometry_valid=True) is None
+        assert tracker.update(second, reachable=True, geometry_valid=True) is not None
 
     def test_missing_or_non_ok_candidate_resets_streak(self):
         tracker = GoalTracker(
@@ -197,10 +197,10 @@ class TestGoalArrival:
             stable_frames=2,
         )
         near = _obs("chair", 1.01)
-        assert tracker.update(near) is None
-        assert tracker.update(None) is None
-        assert tracker.update(near) is None
-        assert tracker.update(near) is not None
+        assert tracker.update(near, reachable=True, geometry_valid=True) is None
+        assert tracker.update(None, reachable=True, geometry_valid=True) is None
+        assert tracker.update(near, reachable=True, geometry_valid=True) is None
+        assert tracker.update(near, reachable=True, geometry_valid=True) is not None
 
     def test_arrival_direction_is_spoken(self):
         message = arrival_message(_obs("chair", 0.8, lateral_m=1.5))

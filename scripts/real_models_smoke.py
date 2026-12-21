@@ -123,37 +123,13 @@ def write_png(path: Path, rgb: np.ndarray) -> None:
     path.write_bytes(payload)
 
 
-def _yolo_weights(weights_dir: Path) -> Path:
-    """Prefer the managed weights folder, then the repository-root checkpoint."""
-    managed = weights_dir / "yolo11n.pt"
-    if managed.exists():
-        return managed
-    return REPO_ROOT / "yolo11n.pt"
+from live.artifacts import _yolo_weights
 
 
-def _depth_target(depth_variant: str) -> str:
-    if depth_variant not in DEPTH_TARGETS:
-        raise ValueError(
-            f"depth variant must be one of {sorted(DEPTH_TARGETS)}, got {depth_variant!r}"
-        )
-    return DEPTH_TARGETS[depth_variant]
+from live.artifacts import _depth_target
 
 
-def check_weights(
-    weights_dir: Path, depth_variant: str = "indoor"
-) -> list[dict[str, str]]:
-    """Return missing-weight entries for the real backends."""
-    depth_target = _depth_target(depth_variant)
-    missing = []
-    checks = [
-        ("nvidia/segformer-b0-finetuned-ade-512-512", weights_dir / "segformer-b0-ade" / "config.json"),
-        (DEPTH_MODEL_IDS[depth_variant], weights_dir / depth_target / "config.json"),
-        ("yolo11n.pt", _yolo_weights(weights_dir)),
-    ]
-    for model_id, expected in checks:
-        if not expected.exists():
-            missing.append({"model": model_id, "expected_path": str(expected)})
-    return missing
+from live.artifacts import check_weights
 
 
 def _fake_scene_kwargs(image: np.ndarray) -> dict[str, Any]:

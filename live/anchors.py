@@ -116,8 +116,6 @@ def assign_track_ids(
     The tracker expects legacy ``Detection`` objects. Depth is left unknown
     here; the anchor step supplies the metric distance afterwards.
     """
-    if not detections:
-        return []
     track = tracker if tracker is not None else ObjectTracker()
     legacy: list[Detection] = []
     for det in detections:

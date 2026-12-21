@@ -18,12 +18,12 @@ ID2LABEL = {
 }
 
 # Hand-derived from the documented default rules:
-# wall->wall, floor->floor, road->floor, person->obstacle,
+# wall->wall, floor->floor, road->other, person->obstacle,
 # sky->other (sky mask is separate), windowpane->obstacle, banana->other.
 EXPECTED = {
     0: MASK_WALL,
     1: MASK_FLOOR,
-    2: MASK_FLOOR,
+    2: MASK_OTHER,
     3: MASK_OBSTACLE,
     4: MASK_OTHER,
     5: MASK_OBSTACLE,

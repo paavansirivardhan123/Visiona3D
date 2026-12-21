@@ -426,7 +426,15 @@ class TestRunnerMapObjects:
 
 class TestRunnerSummaryTrail:
     def _runner(self) -> LiveRunner:
+        from live.metrics import RuntimeMetrics
+        from live.runner import LiveConfig
         runner = LiveRunner.__new__(LiveRunner)
+        runner.metrics = RuntimeMetrics()
+        runner._warmup_report = None
+        runner.seg_backend = SimpleNamespace(device="cpu")
+        runner._perception_status_counts = {}
+        runner._ground_memory_counts = {}
+        runner._diagnostics = None
         runner.trace = SessionTrace()
         runner.db = SimpleNamespace(path=None)
         runner.session_id = None
@@ -442,6 +450,12 @@ class TestRunnerSummaryTrail:
         runner._processed = 4
         runner._started_s = time.monotonic()
         runner._errors = []
+        runner._decision_counts = {}
+        runner._latencies_ms = []
+        runner._observation_count = 0
+        runner.config = LiveConfig(demo=True, hfov_deg=75)
+        runner._calibration = None
+        runner._outputs = SimpleNamespace(dropped=0)
         return runner
 
     def test_summary_reports_the_trail(self):

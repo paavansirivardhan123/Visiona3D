@@ -140,7 +140,7 @@ def load_unified(resume_path, base_weights, device="cpu", use_ema=True):
 
     `base_weights` is the original yolo26n-seg.pt (it only supplies the architecture; the trained values come from the checkpoint).
     """
-    ck = torch.load(resume_path, map_location="cpu", weights_only=False)
+    ck = torch.load(resume_path, map_location="cpu", weights_only=True)
     model = UnifiedYOLO26(base_weights)
     state = ck["ema"] if use_ema and ck.get("ema") is not None else ck["model"]
     model.load_state_dict(state)

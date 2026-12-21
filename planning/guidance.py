@@ -148,12 +148,15 @@ def _compute_guidance_impl(
     abstain_rule: Optional[AbstainRule] = None,
     points_g: Optional[np.ndarray] = None,
     certified_floor_mask: Optional[np.ndarray] = None,
+    floor_label_mask: Optional[np.ndarray] = None,
+    veto_mask: Optional[np.ndarray] = None,
     plane_inlier_ratio: float = 1.0,
     plane_status: str = "OK",
     scale_status: str = "OK",
     nearest_obstacle: Optional[dict[str, Any]] = None,
     caution_clearance_m: Optional[float] = DEFAULT_CAUTION_CLEARANCE_M,
     lookahead_dist_m: float = DEFAULT_LOOKAHEAD_DISTANCE_M,
+    require_obstacle_interval: bool = False,
 ) -> Guidance:
     """Compute guidance decision and navigation signals.
 
@@ -207,17 +210,19 @@ def _compute_guidance_impl(
                 plane_inlier_ratio=plane_inlier_ratio,
                 plane_status=plane_status,
                 scale_status=scale_status,
+                floor_label_mask=floor_label_mask,
+                veto_mask=veto_mask,
                 nearest_obstacle_pred_m=pred_m,
                 nearest_obstacle_lower_m=lower_m,
                 nearest_obstacle_upper_m=upper_m,
             )
         else:
-            # Construct pass-through features when raw cloud unavailable
+            # Missing evidence must never manufacture a passing certificate.
             abstain_decision = AbstainDecision(
-                abstain=False,
-                reasons=["no cloud supplied; abstention bypassed"],
+                abstain=True,
+                reasons=["cloud or floor certification unavailable"],
                 features=AbstainFeatures(
-                    certified_floor_fraction=1.0,
+                    certified_floor_fraction=0.0,
                     relative_interval_width=None,
                     plane_inlier_ratio=plane_inlier_ratio,
                     plane_status=plane_status,
@@ -248,6 +253,16 @@ def _compute_guidance_impl(
                 "distance_nominal_m": float("inf"),
                 "bearing_deg": 0.0,
             }
+
+    if (require_obstacle_interval and nearest_obstacle.get("label") != "none"
+            and ("distance_lower_m" not in nearest_obstacle
+                 or not math.isfinite(float(nearest_obstacle["distance_lower_m"]))
+                 or float(nearest_obstacle["distance_lower_m"]) <= 0.0)):
+        abstain_decision = AbstainDecision(
+            abstain=True,
+            reasons=[*abstain_decision.reasons, "usable obstacle interval unavailable"],
+            features=abstain_decision.features,
+        )
 
     # 3. Lateral clearances (left X < 0, right X > 0 in forward view Y > 0)
     c_grid, r_grid = np.meshgrid(np.arange(cfg.n_cols), np.arange(cfg.n_rows))
@@ -285,7 +300,8 @@ def _compute_guidance_impl(
             path_result = astar_plan(costmap, (start_col, start_row), target)
 
     # 6. Check planner status
-    if path_result.status != "OK" or len(path_result.path_world) == 0:
+    if (path_result.status != "OK" or len(path_result.path_world) < 2
+            or not math.isfinite(path_result.length_m) or path_result.length_m <= 0.0):
         timings["total_ms"] = (time.perf_counter() - start_time) * 1000.0
         return Guidance(
             decision="STOP_BLOCKED",
@@ -295,7 +311,7 @@ def _compute_guidance_impl(
             left_clearance_m=left_clr,
             right_clearance_m=right_clr,
             nearest_obstacle=nearest_obstacle,
-            reasons=[f"Planner status: {path_result.status}"],
+            reasons=[f"Planner status: {path_result.status}; no traversable path with forward progress"],
             abstain_features=abstain_decision.features.to_dict(),
             timings=timings,
         )

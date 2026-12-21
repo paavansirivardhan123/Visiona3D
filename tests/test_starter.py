@@ -21,6 +21,7 @@ def test_defaults_start_webcam_and_save_the_map(monkeypatch):
     assert starter.menu() == 0
     assert calls == [
         [
+            "--demo",
             "--source",
             "0",
             "--profile",
@@ -49,6 +50,7 @@ def test_video_answers_build_the_full_command(monkeypatch, tmp_path):
     assert starter.menu() == 0
     assert calls == [
         [
+            "--demo",
             "--source",
             str(video),
             "--max-frames",

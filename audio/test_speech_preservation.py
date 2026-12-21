@@ -1,368 +1,223 @@
-"""
-Preservation Property Tests for Goal Speech Timing Sync
+"""Offline regression tests: no speech driver, speaker or microphone is opened."""
 
-**Validates: Requirements 3.1, 3.2, 3.3, 3.4, 3.5**
-
-These tests verify that non-scheduled message behaviors (emergency, ducking, 
-queue flushing, cooldown) work correctly on UNFIXED code. These tests are 
-EXPECTED TO PASS on unfixed code, establishing the baseline behavior that 
-must be preserved after implementing the scheduled message fix.
-
-Property 2: Preservation - Non-Scheduled Message Behavior
-For any speech message where scheduled_time is None or is_emergency is True,
-the system should produce exactly the same immediate playback behavior as the
-original code, preserving emergency response, normal priority processing, 
-ducking, and queue flushing.
-"""
-
-import unittest
+import threading
 import time
-import queue as queue_module
+
+import pytest
+
 from audio.speech import SpeechEngine
 
 
-class TestPreservationProperties(unittest.TestCase):
-    """
-    Preservation property tests for non-scheduled message behavior.
-    
-    These tests observe and encode the CURRENT behavior on unfixed code.
-    They should PASS on unfixed code and continue to PASS on fixed code,
-    ensuring the fix doesn't break existing functionality.
-    """
-    
-    def setUp(self):
-        """Set up a SpeechEngine instance for testing."""
-        self.speech = SpeechEngine()
-        time.sleep(0.2)  # Let worker thread start
-        
-    def tearDown(self):
-        """Clean up the speech engine."""
-        self.speech._running = False
-        time.sleep(0.2)
-    
-    def test_preservation_emergency_messages_play_immediately(self):
-        """
-        **Validates: Requirement 3.1**
-        
-        Emergency messages must play immediately without any delay,
-        bypassing all scheduling logic.
-        
-        This test observes the current behavior on unfixed code and ensures
-        it continues to work after the fix is implemented.
-        
-        Expected on UNFIXED code: PASS (emergency messages work correctly)
-        Expected on FIXED code: PASS (behavior preserved)
-        """
-        # Queue an emergency message
-        start_time = time.time()
-        self.speech.speak(
-            "Emergency: Collision imminent!",
-            emergency=True
-        )
-        
-        # Emergency messages should be in the emergency queue immediately
-        time.sleep(0.1)  # Small delay for queue processing
-        
-        # Verify emergency queue was used (by checking it's now empty after processing)
-        # The emergency queue should have been processed immediately
-        self.assertTrue(
-            self.speech._eq.empty(),
-            "Emergency queue should be empty after immediate processing"
-        )
-        
-        # Verify the message was logged (indicates it was processed)
-        elapsed = time.time() - start_time
-        self.assertLess(
-            elapsed, 1.0,
-            f"Emergency message should be processed within 1 second, took {elapsed:.2f}s"
-        )
-    
-    def test_preservation_ducking_silences_speech(self):
-        """
-        **Validates: Requirement 3.2**
-        
-        Ducking (volume=0.0) when microphone is active must pause or silence
-        speech appropriately without affecting queue contents.
-        
-        Expected on UNFIXED code: PASS (ducking works correctly)
-        Expected on FIXED code: PASS (behavior preserved)
-        """
-        # Verify initial volume is 1.0
-        self.assertEqual(self.speech._volume, 1.0, "Initial volume should be 1.0")
-        
-        # Activate ducking
-        self.speech.duck()
-        
-        # Verify volume is set to 0.0
-        self.assertEqual(
-            self.speech._volume, 0.0,
-            "Ducking should set volume to 0.0"
-        )
-        
-        # Verify interrupt flag is set
-        self.assertTrue(
-            self.speech._interrupt_requested,
-            "Ducking should set interrupt_requested flag"
-        )
-        
-        # Queue a message during ducking
-        self.speech.speak("Test message during ducking", priority=True)
-        time.sleep(0.1)
-        
-        # Verify message is still in queue (not processed during ducking)
-        # Priority queue should have the message waiting
-        self.assertFalse(
-            self.speech._pq.empty(),
-            "Messages should remain queued during ducking"
-        )
-        
-        # Restore volume
-        self.speech.unduck()
-        
-        # Verify volume is restored
-        self.assertEqual(
-            self.speech._volume, 1.0,
-            "Unduck should restore volume to 1.0"
-        )
-        
-        # Verify interrupt flag is cleared
-        self.assertFalse(
-            self.speech._interrupt_requested,
-            "Unduck should clear interrupt_requested flag"
-        )
-    
-    def test_preservation_queue_flushing_clears_all_queues(self):
-        """
-        **Validates: Requirement 3.4**
-        
-        Queue flushing via _flush_all() must clear all queues including
-        any scheduled messages.
-        
-        Expected on UNFIXED code: PASS (flushing works correctly)
-        Expected on FIXED code: PASS (behavior preserved, including scheduled messages)
-        """
-        # Queue messages in all three queues
-        self.speech.speak("Emergency message", emergency=True)
-        self.speech.speak("Priority message", priority=True, bypass_cooldown=True)
-        self.speech.speak("Normal message")
-        
-        time.sleep(0.1)  # Let messages queue
-        
-        # Flush all queues
-        self.speech._flush_all()
-        
-        # Verify all queues are empty
-        self.assertTrue(
-            self.speech._eq.empty(),
-            "Emergency queue should be empty after flush"
-        )
-        self.assertTrue(
-            self.speech._pq.empty(),
-            "Priority queue should be empty after flush"
-        )
-        self.assertTrue(
-            self.speech._nq.empty(),
-            "Normal queue should be empty after flush"
-        )
-    
-    def test_preservation_semantic_cooldown_filters_duplicates(self):
-        """
-        **Validates: Requirement 3.3**
-        
-        Semantic cooldown and anti-spam filtering must continue to filter
-        duplicate messages using the same logic as before the fix.
-        
-        Expected on UNFIXED code: PASS (cooldown works correctly)
-        Expected on FIXED code: PASS (behavior preserved)
-        """
-        # Queue the same semantic message twice within cooldown period
-        message = "Goal detected 10 meters ahead"
-        
-        # First message should be queued
-        self.speech.speak(message, priority=True)
-        time.sleep(0.1)
-        
-        # Record queue size after first message
-        first_queue_size = self.speech._pq.qsize()
-        
-        # Second message should be filtered by cooldown (same semantic content)
-        self.speech.speak(message, priority=True)
-        time.sleep(0.1)
-        
-        # Queue size should not increase (message was filtered)
-        second_queue_size = self.speech._pq.qsize()
-        
-        self.assertEqual(
-            first_queue_size, second_queue_size,
-            "Duplicate messages within cooldown should be filtered"
-        )
-        
-        # Verify semantic history was updated
-        import re
-        semantic_base = re.sub(r'\d+', '', message.strip().lower())
-        self.assertIn(
-            semantic_base,
-            self.speech._semantic_history,
-            "Semantic history should track message"
-        )
-    
-    def test_preservation_normal_priority_messages_process_immediately(self):
-        """
-        **Validates: Requirement 3.5**
-        
-        Normal priority messages without scheduled_time should continue to
-        process immediately in the same order and timing as before the fix.
-        
-        Expected on UNFIXED code: PASS (normal messages work correctly)
-        Expected on FIXED code: PASS (behavior preserved)
-        """
-        # Queue a normal priority message
-        start_time = time.time()
-        self.speech.speak(
-            "Normal priority message",
-            priority=True,
-            bypass_cooldown=True
-        )
-        
-        # Message should be queued immediately
-        time.sleep(0.1)
-        
-        # Verify message was queued (or already processed)
-        elapsed = time.time() - start_time
-        self.assertLess(
-            elapsed, 1.0,
-            f"Normal priority message should be queued within 1 second, took {elapsed:.2f}s"
-        )
-    
-    def test_preservation_property_all_non_scheduled_messages_queue_immediately(self):
-        """
-        **Validates: Requirements 3.1, 3.2, 3.3, 3.4, 3.5**
-        
-        Property-based test: For any message without scheduled_time,
-        the system should queue it immediately without delay.
-        
-        This test generates many random message combinations to verify
-        that all non-scheduled messages continue to work correctly.
-        
-        Expected on UNFIXED code: PASS (all non-scheduled messages work)
-        Expected on FIXED code: PASS (behavior preserved)
-        """
-        # Test multiple combinations of message types
-        test_cases = [
-            ("Emergency test", True, False),
-            ("Priority test", False, True),
-            ("Normal test", False, False),
-            ("Emergency priority", True, True),
-            ("Goal detected 10 meters ahead", False, True),
-            ("Warning: Very close object", False, True),
-        ]
-        
-        for message_text, is_emergency, is_priority in test_cases:
-            with self.subTest(message=message_text, emergency=is_emergency, priority=is_priority):
-                # Queue the message
-                start_time = time.time()
-                
-                try:
-                    self.speech.speak(
-                        message_text,
-                        priority=is_priority,
-                        bypass_cooldown=True,
-                        emergency=is_emergency
-                    )
-                    
-                    # Message should be queued immediately
-                    time.sleep(0.05)
-                    
-                    elapsed = time.time() - start_time
-                    
-                    # Verify message was queued quickly (within 0.5 seconds)
-                    self.assertLess(
-                        elapsed, 0.5,
-                        f"Message should be queued within 0.5 seconds, took {elapsed:.2f}s"
-                    )
-                    
-                except Exception as e:
-                    self.fail(f"Message queueing failed: {e}")
-    
-    def test_preservation_property_queue_flushing_clears_all_messages(self):
-        """
-        **Validates: Requirement 3.4**
-        
-        Property-based test: Queue flushing should clear all messages
-        regardless of how many are queued or their type.
-        
-        Expected on UNFIXED code: PASS (flushing works for all cases)
-        Expected on FIXED code: PASS (behavior preserved, including scheduled messages)
-        """
-        # Test with different numbers of messages
-        test_cases = [1, 2, 3, 5]
-        
-        for num_messages in test_cases:
-            with self.subTest(num_messages=num_messages):
-                # Queue multiple messages
-                for i in range(num_messages):
-                    self.speech.speak(
-                        f"Test message {i}",
-                        priority=True,
-                        bypass_cooldown=True
-                    )
-                
-                time.sleep(0.1)  # Let messages queue
-                
-                # Flush all queues
-                self.speech._flush_all()
-                
-                # Verify all queues are empty
-                self.assertTrue(
-                    self.speech._eq.empty() and 
-                    self.speech._pq.empty() and 
-                    self.speech._nq.empty(),
-                    f"All queues should be empty after flushing {num_messages} messages"
-                )
-    
-    def test_preservation_property_ducking_volume_changes_are_consistent(self):
-        """
-        **Validates: Requirement 3.2**
-        
-        Property-based test: Ducking and unducking should consistently
-        change volume between 0.0 and 1.0.
-        
-        Expected on UNFIXED code: PASS (ducking works consistently)
-        Expected on FIXED code: PASS (behavior preserved)
-        """
-        # Test multiple duck/unduck sequences
-        volume_changes = [
-            [True, False],
-            [True, True, False],
-            [True, False, True, False],
-            [False, True, False],
-        ]
-        
-        for sequence in volume_changes:
-            with self.subTest(sequence=sequence):
-                for should_duck in sequence:
-                    if should_duck:
-                        self.speech.duck()
-                        self.assertEqual(
-                            self.speech._volume, 0.0,
-                            "Duck should set volume to 0.0"
-                        )
-                        self.assertTrue(
-                            self.speech._interrupt_requested,
-                            "Duck should set interrupt flag"
-                        )
-                    else:
-                        self.speech.unduck()
-                        self.assertEqual(
-                            self.speech._volume, 1.0,
-                            "Unduck should set volume to 1.0"
-                        )
-                        self.assertFalse(
-                            self.speech._interrupt_requested,
-                            "Unduck should clear interrupt flag"
-                        )
+class FakeBackend:
+    def __init__(self):
+        self.started = []
+        self.stopped = []
+        self.active = None
+        self.auto_finish = True
+        self.exit_code = 0
+        self.owner = None
+
+    def factory(self):
+        self.owner = threading.get_ident()
+        return self
+
+    def start(self, text):
+        assert threading.get_ident() == self.owner
+        self.active = text
+        self.started.append((text, time.monotonic()))
+
+    def poll(self):
+        assert threading.get_ident() == self.owner
+        if self.auto_finish:
+            self.active = None
+            return self.exit_code
+        return None
+
+    def stop(self):
+        assert threading.get_ident() == self.owner
+        if self.active is not None:
+            self.stopped.append(self.active)
+            self.active = None
 
 
-if __name__ == '__main__':
-    # Run tests with verbose output
-    unittest.main(verbosity=2)
+def wait_until(predicate, timeout=1.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.002)
+    assert predicate(), "speech worker did not reach the expected state"
+
+
+@pytest.fixture
+def output():
+    backend = FakeBackend()
+    speech = SpeechEngine(_backend_factory=backend.factory)
+    assert speech.wait_ready(1.0)
+    try:
+        yield speech, backend
+    finally:
+        speech.stop()
+        assert not speech._thread.is_alive()
+
+
+def test_emergency_preempts_active_speech_and_discards_all_old_guidance(output):
+    speech, backend = output
+    backend.auto_finish = False
+    speech.speak("Clear ahead. Continue.")
+    wait_until(lambda: len(backend.started) == 1)
+    speech.speak("Turn left later.", priority=True, scheduled_time=time.time() + 60)
+    speech.speak("Continue later.", scheduled_time=time.time() + 60)
+
+    started = time.monotonic()
+    speech.speak("STOP. Path unavailable.", emergency=True)
+    wait_until(lambda: len(backend.started) == 2)
+
+    assert backend.stopped == ["Clear ahead. Continue."]
+    assert backend.started[1][0] == "STOP. Path unavailable."
+    assert backend.started[1][1] - started < 0.5
+    assert speech._pq.empty() and speech._nq.empty() and speech._eq.empty()
+
+
+def test_duck_preserves_pending_fresh_guidance_and_emergency_bypasses_it(output):
+    speech, backend = output
+    speech.duck()
+    assert speech._volume == 0.0 and speech._interrupt_requested
+    speech.speak("Turn left.", priority=True)
+    time.sleep(0.05)
+    assert backend.started == []
+    assert speech._pq.qsize() == 1
+    speech.unduck()
+    wait_until(lambda: len(backend.started) == 1)
+    assert speech._volume == 1.0 and not speech._interrupt_requested
+
+    speech.duck()
+    speech.speak("Continue.", priority=True)
+    speech.speak("STOP.", emergency=True)
+    wait_until(lambda: len(backend.started) == 2)
+    assert backend.started[1][0] == "STOP."
+    assert speech._pq.empty()
+
+
+def test_duck_cancels_active_guidance_instead_of_resuming_partial_instruction(output):
+    speech, backend = output
+    backend.auto_finish = False
+    speech.speak("Continue straight ahead.")
+    wait_until(lambda: backend.active is not None)
+    speech.duck()
+    wait_until(lambda: len(backend.stopped) == 1)
+    speech.unduck()
+    time.sleep(0.05)
+    assert len(backend.started) == 1
+
+
+def test_priority_semantic_cooldown_applies_unless_explicitly_bypassed(output):
+    speech, _backend = output
+    speech.duck()
+    assert speech.speak("Goal found 10 meters ahead.", priority=True)
+    assert not speech.speak("Goal found 8 meters ahead.", priority=True)
+    assert speech._pq.qsize() == 1
+    assert speech.speak("Goal found 8 meters ahead.", priority=True, bypass_cooldown=True)
+    assert speech._pq.qsize() == 2
+
+
+def test_queues_and_semantic_history_are_bounded(output):
+    speech, _backend = output
+    speech.duck()
+    for i in range(200):
+        speech.speak(f"Priority {chr(1000 + i)}", priority=True, bypass_cooldown=True)
+        speech.speak(f"Normal {chr(1000 + i)}", bypass_cooldown=True)
+    assert speech._pq.qsize() == speech._pq.maxsize == 8
+    assert speech._nq.qsize() == speech._nq.maxsize == 1
+    assert speech._eq.maxsize == 1
+    assert len(speech._semantic_history) <= 128
+
+
+def test_interrupt_cancels_active_and_queued_speech(output):
+    speech, backend = output
+    backend.auto_finish = False
+    speech.speak("Continue.")
+    wait_until(lambda: backend.active is not None)
+    speech.speak("Later.", priority=True)
+    speech.interrupt()
+    wait_until(lambda: len(backend.stopped) == 1)
+    assert speech._pq.empty() and speech._nq.empty() and speech._eq.empty()
+
+
+def test_invalidation_cancels_guidance_but_preserves_current_stop(output):
+    speech, backend = output
+    backend.auto_finish = False
+    speech.speak("Continue.")
+    wait_until(lambda: len(backend.started) == 1)
+    speech.invalidate_guidance()
+    wait_until(lambda: backend.active is None)
+    speech.speak("STOP.", emergency=True)
+    wait_until(lambda: len(backend.started) == 2)
+    speech.invalidate_guidance()
+    time.sleep(0.05)
+    assert backend.active == "STOP."
+    assert backend.stopped == ["Continue."]
+
+
+def test_backend_failure_is_unavailable_instead_of_false_printed_success(output):
+    speech, backend = output
+    backend.exit_code = 1
+    speech.speak("Test.")
+    wait_until(lambda: speech.error is not None)
+    assert not speech.available
+    assert not speech.speak("Another test.")
+
+
+def test_initialization_failure_is_reported_without_touching_audio():
+    def fail():
+        raise RuntimeError("No output backend")
+
+    speech = SpeechEngine(_backend_factory=fail)
+    try:
+        assert not speech.wait_ready(1.0)
+        assert "No output backend" in speech.error
+        assert not speech.available
+    finally:
+        speech.stop()
+
+
+def test_terminal_stop_can_drain_before_shutdown(output):
+    speech, backend = output
+    speech.speak("STOP. Navigation ended.", emergency=True)
+    assert speech.wait_idle(timeout_s=1.0)
+    assert [text for text, _when in backend.started] == ["STOP. Navigation ended."]
+    assert backend.stopped == []
+
+
+def test_wait_idle_times_out_for_stuck_output_without_blocking_shutdown(output):
+    speech, backend = output
+    backend.auto_finish = False
+    speech.speak("STOP.", emergency=True)
+    wait_until(lambda: backend.active == "STOP.")
+    started = time.monotonic()
+    assert not speech.wait_idle(timeout_s=0.05)
+    assert time.monotonic() - started < 0.5
+    speech.stop()
+    assert backend.stopped == ["STOP."]
+
+
+def test_wait_idle_does_not_report_pending_scheduled_or_ducked_speech_as_finished(output):
+    speech, backend = output
+    speech.duck()
+    speech.speak("Pending.", priority=True)
+    assert not speech.wait_idle(timeout_s=0.05)
+    assert backend.started == []
+    speech.interrupt()
+    assert speech.wait_idle(timeout_s=1.0)
+
+
+def test_wait_idle_reports_unavailable_backend_without_claiming_delivery():
+    def fail():
+        raise RuntimeError("No output")
+
+    speech = SpeechEngine(_backend_factory=fail)
+    try:
+        assert not speech.wait_ready(1.0)
+        assert not speech.wait_idle(0.05)
+    finally:
+        speech.stop()
